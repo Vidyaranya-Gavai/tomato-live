@@ -29,6 +29,8 @@ export const ERROR_STATUS = {
   RATE_LIMITED: 429,
   // 500
   INTERNAL_ERROR: 500,
+  // 503
+  SERVICE_UNAVAILABLE: 503,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

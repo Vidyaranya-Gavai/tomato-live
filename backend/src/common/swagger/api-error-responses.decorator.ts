@@ -12,6 +12,7 @@ const DESCRIPTIONS: Record<number, string> = {
   422: 'Request understood but cannot be processed',
   429: 'Too many requests',
   500: 'Unexpected server error',
+  503: 'A required dependency is unavailable',
 };
 
 // Matches ErrorResponse in errors/error-codes.ts.
