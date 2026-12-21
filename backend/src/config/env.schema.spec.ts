@@ -1,0 +1,83 @@
+import { envSchema } from './env.schema.js';
+
+const valid = {
+  DATABASE_URL: 'postgresql://u:p@localhost:5432/tomato_live?schema=public',
+  REDIS_URL: 'redis://localhost:6379',
+  JWT_SECRET: 'a-sufficiently-long-secret',
+  PAYMENT_WEBHOOK_SECRET: 'whsec_aiopen_r2_test',
+};
+
+function parse(overrides: Record<string, string | undefined> = {}) {
+  return envSchema.safeParse({ ...valid, ...overrides });
+}
+
+function issuePaths(result: ReturnType<typeof parse>): string[] {
+  return result.success ? [] : result.error.issues.map((i) => String(i.path[0]));
+}
+
+describe('envSchema', () => {
+  it('accepts the minimal valid env and applies defaults', () => {
+    const result = parse();
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({
+      NODE_ENV: 'development',
+      PORT: 3000,
+      PROCESS_ROLE: 'all',
+      DB_SCHEMA: 'public',
+      JWT_EXPIRES_IN: '1d',
+      WEBHOOK_TOLERANCE_SECONDS: 300,
+      EVAL_ENDPOINTS_ENABLED: false,
+      OFFER_TIMEOUT_SECONDS: 30,
+      RIDER_OFFLINE_AFTER_SECONDS: 60,
+    });
+  });
+
+  it.each(['DATABASE_URL', 'REDIS_URL', 'JWT_SECRET', 'PAYMENT_WEBHOOK_SECRET'])(
+    'rejects a missing %s',
+    (key) => {
+      expect(issuePaths(parse({ [key]: undefined }))).toContain(key);
+    },
+  );
+
+  it('coerces numeric strings from the environment', () => {
+    const result = parse({ PORT: '8080', OFFER_TIMEOUT_SECONDS: '5' });
+    expect(result.data).toMatchObject({ PORT: 8080, OFFER_TIMEOUT_SECONDS: 5 });
+  });
+
+  it('rejects an out-of-range port', () => {
+    expect(issuePaths(parse({ PORT: '70000' }))).toContain('PORT');
+  });
+
+  it.each([
+    ['true', true],
+    ['1', true],
+    ['false', false],
+    ['0', false],
+  ])('parses EVAL_ENDPOINTS_ENABLED=%s as %s', (raw, expected) => {
+    expect(parse({ EVAL_ENDPOINTS_ENABLED: raw }).data?.EVAL_ENDPOINTS_ENABLED).toBe(expected);
+  });
+
+  it('rejects an unrecognised boolean instead of treating it as true', () => {
+    expect(issuePaths(parse({ EVAL_ENDPOINTS_ENABLED: 'yes' }))).toContain('EVAL_ENDPOINTS_ENABLED');
+  });
+
+  it('rejects non-postgres and non-redis URLs', () => {
+    expect(issuePaths(parse({ DATABASE_URL: 'mysql://x' }))).toContain('DATABASE_URL');
+    expect(issuePaths(parse({ REDIS_URL: 'http://x' }))).toContain('REDIS_URL');
+  });
+
+  it('rejects a short JWT secret and a malformed expiry', () => {
+    expect(issuePaths(parse({ JWT_SECRET: 'short' }))).toContain('JWT_SECRET');
+    expect(issuePaths(parse({ JWT_EXPIRES_IN: 'tomorrow' }))).toContain('JWT_EXPIRES_IN');
+  });
+
+  it('rejects a placeholder JWT secret only in production', () => {
+    const placeholder = { JWT_SECRET: 'dev-only-change-me' };
+    expect(parse({ ...placeholder, NODE_ENV: 'development' }).success).toBe(true);
+    expect(issuePaths(parse({ ...placeholder, NODE_ENV: 'production' }))).toContain('JWT_SECRET');
+  });
+
+  it('rejects an unknown PROCESS_ROLE', () => {
+    expect(issuePaths(parse({ PROCESS_ROLE: 'everything' }))).toContain('PROCESS_ROLE');
+  });
+});

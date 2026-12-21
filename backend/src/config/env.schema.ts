@@ -1,0 +1,67 @@
+import { z } from 'zod';
+
+// "false" and "0" must be false. z.coerce.boolean() would treat any non-empty
+// string, including "false", as true.
+const booleanFlag = z
+  .enum(['true', 'false', '1', '0'])
+  .transform((value) => value === 'true' || value === '1');
+
+const positiveInt = z.coerce.number().int().positive();
+
+// Placeholder secrets that must never reach production.
+const PLACEHOLDER_SECRETS = new Set(['change-me', 'dev-only-change-me']);
+
+export const envSchema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+    // all = HTTP API + dispatch worker + sweepers in one process.
+    // api / worker split them when running more than one instance.
+    PROCESS_ROLE: z.enum(['all', 'api', 'worker']).default('all'),
+
+    DATABASE_URL: z
+      .string()
+      .min(1, 'DATABASE_URL is required')
+      .refine((url) => /^postgres(ql)?:\/\//.test(url), {
+        message: 'DATABASE_URL must start with postgresql://',
+      }),
+    DB_SCHEMA: z.string().min(1).default('public'),
+
+    REDIS_URL: z
+      .string()
+      .min(1, 'REDIS_URL is required')
+      .refine((url) => /^rediss?:\/\//.test(url), {
+        message: 'REDIS_URL must start with redis:// or rediss://',
+      }),
+
+    JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
+    // Seconds-based duration such as 30m, 12h or 1d.
+    JWT_EXPIRES_IN: z
+      .string()
+      .regex(/^\d+[smhd]$/, 'JWT_EXPIRES_IN must look like 30m, 12h or 1d')
+      .default('1d'),
+
+    // Shared secret for the mock payment provider's HMAC-SHA256 signature.
+    PAYMENT_WEBHOOK_SECRET: z.string().min(1, 'PAYMENT_WEBHOOK_SECRET is required'),
+    // How far the webhook's signed timestamp may drift from our clock.
+    WEBHOOK_TOLERANCE_SECONDS: positiveInt.default(300),
+
+    // Enables POST /api/eval/actors for the automated test harness.
+    EVAL_ENDPOINTS_ENABLED: booleanFlag.default(false),
+
+    // Dispatch timings from the brief: 30 s to accept, 60 s silence = offline.
+    OFFER_TIMEOUT_SECONDS: positiveInt.default(30),
+    RIDER_OFFLINE_AFTER_SECONDS: positiveInt.default(60),
+  })
+  .superRefine((env, ctx) => {
+    if (env.NODE_ENV === 'production' && PLACEHOLDER_SECRETS.has(env.JWT_SECRET)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['JWT_SECRET'],
+        message: 'JWT_SECRET is still a placeholder; set a real secret in production',
+      });
+    }
+  });
+
+// What the rest of the app sees after validation and coercion.
+export type Env = z.infer<typeof envSchema>;
