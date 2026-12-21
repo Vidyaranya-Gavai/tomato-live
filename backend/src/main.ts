@@ -5,7 +5,8 @@ import { setupApp } from './app.setup.js';
 import type { Env } from './config/env.schema.js';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // rawBody keeps the exact request bytes, which the payment webhook signature is computed over.
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   setupApp(app);
   // Close the database and Redis cleanly on SIGTERM (deploys, restarts).
   app.enableShutdownHooks();

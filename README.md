@@ -33,7 +33,7 @@ Status is updated in the same commit as the work it describes.
 | M3 | Rider locations in Redis GEO, offline after 60 s of silence | Planned | |
 | M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Planned | Database guards for both rules are already in the migration |
 | M5 | Live tracking over SSE with an updating ETA | Planned | |
-| M6 | Signed payment webhook, idempotent, order accepted only after payment | Planned | |
+| M6 | Signed payment webhook, idempotent, order accepted only after payment | Done | Payment marks the order PAID; the restaurant then accepts it |
 | M7 | AI support: `POST /api/support/ask`, delay classification | Planned | LLM provider not chosen yet |
 | G1 | Integration tests for dispatch races | Planned | |
 | G2 | Simulator: 200 orders, 100 moving riders | Planned | |
@@ -45,7 +45,7 @@ Test hooks required by the automated tests:
 | --- | --- |
 | `POST /api/eval/actors` (behind `EVAL_ENDPOINTS_ENABLED`) | Done |
 | `GET /api/riders/:id/offers` | Planned |
-| `POST /api/payments/webhook` (HMAC-SHA256 `X-Signature`) | Planned |
+| `POST /api/payments/webhook` (HMAC-SHA256 `X-Signature`) | Done |
 
 Foundations already in place: validated configuration, a single error format with request ids,
 request validation, Swagger docs, liveness and readiness endpoints, and the full database schema.
@@ -89,6 +89,7 @@ Useful scripts (run inside `backend/`):
 | `npm run db:migrate` | Create and apply a migration during development |
 | `npm run db:migrate:deploy` | Apply existing migrations (production) |
 | `npm run db:studio` | Browse the database |
+| `npm run webhook:send -- <order_id> <amount>` | Send a correctly signed payment webhook, as the provider would (needs the app running) |
 
 ## Configuration
 
@@ -150,6 +151,18 @@ Roles that can self-register: `CUSTOMER`, `RIDER`, and `RESTAURANT` (which also 
 **Admin:** created at startup from `ADMIN_EMAIL` and `ADMIN_PASSWORD`. With the values from
 `.env.example`, that is `admin@example.com` / `change-me`; change them for any real deployment.
 
+**Simulating a payment.** An order is created unpaid and a restaurant cannot accept it until a payment webhook arrives. To pay
+for an order by hand (the amount must equal the order's `total`):
+
+```bash
+npm run webhook:send -- <order_id> 500    # prints the signed request and the response
+```
+
+The request is `POST /api/payments/webhook` with header `X-Signature: t=<unix seconds>,v1=<hex>`, where
+`v1 = HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, "<t>.<raw body>")`. Answers: 200 `processed`, 200 `duplicate` (same event id
+again), 200 `ignored` with a reason (unknown order, wrong amount, already paid, other event types), 401 for a bad
+signature or a timestamp more than 5 minutes off.
+
 _Live deployment credentials: to be added._
 
 ## API overview
@@ -172,7 +185,7 @@ shapes is in Swagger UI at `/docs`.
 | `POST /api/riders/:id/location` | that rider | Planned |
 | `GET /api/riders/:id/offers` | that rider | Planned |
 | `POST /api/riders/:id/offers/:offerId/accept` | that rider | Planned |
-| `POST /api/payments/webhook` | signed by the payment provider | Planned |
+| `POST /api/payments/webhook` | signed by the payment provider | Done |
 | `POST /api/support/ask` | customer, admin | Planned |
 
 Every error has the same shape. Branch on `code`, not `message`:
@@ -226,7 +239,8 @@ backend/
 - Roles are read from the signed token, with no database lookup per request. A role change or a
   deleted account takes effect when the token expires (default 1 day). This keeps rider location
   pings free of database reads.
-- Sign-in is not rate limited yet.
+- Sign-in and the payment webhook are not rate limited yet.
+- A payment that arrives for an order already cancelled is recorded as paid (the money did arrive) but does not revive the order. Refunds are not modelled.
 - Idempotency keys are kept indefinitely. A cleanup that drops keys older than 24 hours is planned with the background sweepers.
 - There is no menu or catalogue, so item prices in an order come from the caller; the server only does the arithmetic.
 - `eslint`/`oxlint` could not run on the development machine (a Windows policy blocks the native
@@ -262,6 +276,8 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00010 | Orders | Wrote `POST /api/orders`: the `Idempotency-Key` handling, pricing, the order mapper and the tests. The key is claimed with `INSERT ... ON CONFLICT DO NOTHING` inside one transaction, so a simultaneous duplicate waits and then replays the stored response. | Unit tests for key parsing, canonical hashing and pricing. End-to-end tests on the real database: 15 identical requests at once gave one order; six different bodies on one key gave one 201 and five 422s. Those two tests were also run against a deliberately naive read-then-insert version to confirm they fail on it; the real code was then restored. | The brief does not show the order body the tests send, so the schema is forgiving: only `restaurant_id` is required, `qty` or `quantity` both work, unknown fields are ignored. Money is computed in whole paise to avoid float error. A failed attempt (such as an unknown restaurant) does not use up the key. One AI-written pricing test used the wrong numbers for the limit; the code was right and the test was fixed. |
 
 | 00012 | State machine | Wrote the transition table (one place for every rule), `POST /api/orders/:id/status`, `GET /api/orders/:id`, the cancellation side effects (a cancelled order releases the rider's reserved slot or load) and the tests. A move is a compare-and-set: `UPDATE ... WHERE id = ? AND status = <status just read>`, so only one of two simultaneous requests can win. | End-to-end tests on the real database: all 36 from/to pairs through the API (legal ones succeed, the rest are 409 with the allowed next states), who may do what, payment and rider guards, and races (10 identical accepts, accept against cancel, double delivery). With the compare-and-set removed, the three race tests fail; with it restored they pass. | Decided by me: a malformed id returns 404, not 400. Also 404, not 403, for an order the caller is not part of, so ids cannot be probed. Cancellation rules follow the plan (customer only while PLACED, restaurant until READY, admin after that, nobody once picked up). Locks are always taken in the order order row, offers, riders, to avoid deadlocks. The tests found two things: one test file deleted another file's test admin, which exposed a real bug (a valid token for a deleted account got a 500, now a 401); and the "10 identical moves" test was too weak until it ran several rounds. |
+
+| 00013 | Payments | Wrote the payment webhook: the HMAC signature check (a pure module), a guard that runs it before the body is used, the service that applies a payment, the tests, and a small script that sends a signed webhook. Signature is checked on the exact raw bytes, with a constant-time comparison and a 5-minute timestamp window. Events are made idempotent by claiming the provider's event id with `INSERT ... ON CONFLICT DO NOTHING` in the same transaction that applies the payment. | 32 unit tests on the signature module (including tampering, bad headers and the window edges) and 41 end-to-end tests on the real database playing the provider: forged, tampered, stale and replayed requests, 15 identical events at once, two different events paying one order at once, wrong amounts, unknown orders. With signature checking removed, 12 tests fail; with duplicate detection removed, 3 fail. The demo script was run against a live server. | Defaults I approved: a repeated event id returns 200 `duplicate` (not an error), and payment only marks the order PAID while the restaurant still accepts it. The AI chose to answer events it cannot apply (wrong amount, unknown order) with 200 `ignored` and record them, because a provider retries any non-2xx response forever; that choice is the one most worth questioning in the walkthrough. |
 
 ### Where AI was not used
 
