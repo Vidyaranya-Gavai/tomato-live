@@ -84,13 +84,15 @@ export class AllExceptionsFilter implements ExceptionFilter {
       const payload = exception.getResponse();
       const raw = typeof payload === 'string' ? payload : (payload as { message?: unknown }).message;
 
-      // ValidationPipe reports failures as an array of strings.
+      // Our own validation pipe throws an AppException (handled above). This covers
+      // any other source that reports failures as an array of strings, such as
+      // Nest's class-validator ValidationPipe, in the same shape.
       if (status === HttpStatus.BAD_REQUEST && Array.isArray(raw)) {
         return {
           status,
           code: 'VALIDATION_FAILED',
           message: 'Request validation failed',
-          details: { errors: raw.map(String) },
+          details: { errors: raw.map((message) => ({ field: '$', message: String(message) })) },
         };
       }
 

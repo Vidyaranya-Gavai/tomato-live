@@ -100,7 +100,12 @@ describe('error handling', () => {
     const res = await http.get('/probe/validation').expect(400);
     expect(res.body.error).toMatchObject({
       code: 'VALIDATION_FAILED',
-      details: { errors: ['name: must not be empty', 'qty: must be a number'] },
+      details: {
+        errors: [
+          { field: '$', message: 'name: must not be empty' },
+          { field: '$', message: 'qty: must be a number' },
+        ],
+      },
     });
   });
 
