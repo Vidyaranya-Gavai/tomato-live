@@ -1,0 +1,264 @@
+# Tomato Live
+
+Order dispatch and live tracking backend for a food-delivery service: orders are
+placed and paid, the nearest free rider is offered each ready order, and the customer
+follows the rider live with an ETA.
+
+Built solo for the Round 2 backend build, using NestJS, PostgreSQL and Redis.
+
+- **Live API:** _to be added after deployment_
+- **API docs (Swagger UI):** `/docs` on the running app. The raw OpenAPI document is at `/docs-json`.
+- **Stack:** Node.js, NestJS 12 (TypeScript, ESM), PostgreSQL 17 with Prisma 7, Redis 7 (ioredis, BullMQ), zod
+
+## Contents
+
+1. [Feature status](#feature-status)
+2. [Quick start](#quick-start)
+3. [Configuration](#configuration)
+4. [Test logins](#test-logins)
+5. [API overview](#api-overview)
+6. [Testing](#testing)
+7. [Project layout](#project-layout)
+8. [Known limitations](#known-limitations)
+9. [AI usage log](#ai-usage-log)
+
+## Feature status
+
+Status is updated in the same commit as the work it describes.
+
+| Ref | Feature | Status | Notes |
+| --- | --- | --- | --- |
+| M1 | Auth and roles (customer, restaurant, rider, admin), JWT, input validation, one error format | Done | Login throttling still to do |
+| M2 | Order state machine, idempotent order creation | Planned | Schema and indexes are in place |
+| M3 | Rider locations in Redis GEO, offline after 60 s of silence | Planned | |
+| M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Planned | Database guards for both rules are already in the migration |
+| M5 | Live tracking over SSE with an updating ETA | Planned | |
+| M6 | Signed payment webhook, idempotent, order accepted only after payment | Planned | |
+| M7 | AI support: `POST /api/support/ask`, delay classification | Planned | LLM provider not chosen yet |
+| G1 | Integration tests for dispatch races | Planned | |
+| G2 | Simulator: 200 orders, 100 moving riders | Planned | |
+| Bonus | Batching two orders, surge-aware assignment, rate limiting | Planned | |
+
+Test hooks required by the automated tests:
+
+| Hook | Status |
+| --- | --- |
+| `POST /api/eval/actors` (behind `EVAL_ENDPOINTS_ENABLED`) | Done |
+| `GET /api/riders/:id/offers` | Planned |
+| `POST /api/payments/webhook` (HMAC-SHA256 `X-Signature`) | Planned |
+
+Foundations already in place: validated configuration, a single error format with request ids,
+request validation, Swagger docs, liveness and readiness endpoints, and the full database schema.
+
+## Quick start
+
+Requirements: Node.js 24 (developed on 24.13), and Docker for PostgreSQL and Redis.
+
+```bash
+# 1. Start PostgreSQL 17 and Redis 7 (skip if you already have them)
+docker run -d --name tomato-postgres -p 5432:5432 \
+  -e POSTGRES_USER=postgres_user -e POSTGRES_PASSWORD=change-me -e POSTGRES_DB=tomato_live \
+  postgres:17
+docker run -d --name tomato-redis -p 6379:6379 redis:7
+
+# 2. Install, configure, migrate
+cd backend
+npm install                  # also generates the Prisma client
+cp .env.example .env         # then edit: passwords and JWT_SECRET (see Configuration)
+npm run db:migrate:deploy    # applies prisma/migrations to the database
+
+# 3. Run
+npm run start:dev            # http://localhost:3000, docs at /docs
+```
+
+Check it is up:
+
+```bash
+curl http://localhost:3000/health          # {"status":"ok"}
+curl http://localhost:3000/health/ready    # {"status":"ok","checks":{"database":"up","redis":"up"}}
+```
+
+Useful scripts (run inside `backend/`):
+
+| Script | What it does |
+| --- | --- |
+| `npm run start:dev` | Run with file watching |
+| `npm run build` then `npm run start:prod` | Compile and run the built app |
+| `npm test` | Unit tests (no database needed) |
+| `npm run test:e2e` | End-to-end tests against the real PostgreSQL and Redis in `.env` |
+| `npm run db:migrate` | Create and apply a migration during development |
+| `npm run db:migrate:deploy` | Apply existing migrations (production) |
+| `npm run db:studio` | Browse the database |
+
+## Configuration
+
+All settings come from environment variables, validated at startup: the app refuses to
+boot and lists every problem if one is missing or malformed. `backend/.env.example` is
+the template; `.env` itself is never committed.
+
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | yes | | PostgreSQL connection string |
+| `DB_SCHEMA` | no | `public` | PostgreSQL schema used by the app |
+| `REDIS_URL` | yes | | Redis connection string |
+| `JWT_SECRET` | yes | | Signs access tokens; at least 16 characters. A placeholder is rejected in production |
+| `JWT_EXPIRES_IN` | no | `1d` | Token lifetime, such as `30m`, `12h`, `1d` |
+| `PAYMENT_WEBHOOK_SECRET` | yes | | HMAC secret for the payment webhook. The automated tests use `whsec_aiopen_r2_test` |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | no | | If both are set, this admin is created at startup when it does not exist yet |
+| `EVAL_ENDPOINTS_ENABLED` | no | `false` | Turns on `POST /api/eval/actors`. Needed on the deployment for the automated tests |
+| `PORT` | no | `3000` | HTTP port |
+| `NODE_ENV` | no | `development` | `development`, `test` or `production` |
+| `PROCESS_ROLE` | no | `all` | `all`, `api` or `worker`; lets the API and the dispatch worker run as separate processes later |
+| `WEBHOOK_TOLERANCE_SECONDS` | no | `300` | How old a signed webhook may be before it is rejected |
+| `OFFER_TIMEOUT_SECONDS` | no | `30` | Time a rider has to accept an offer |
+| `RIDER_OFFLINE_AFTER_SECONDS` | no | `60` | Silence after which a rider is treated as offline |
+
+`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` and `DB_NAME` appear in `.env.example` for
+tools such as docker and psql. The app itself reads only `DATABASE_URL` and `DB_SCHEMA`.
+
+## Test logins
+
+There are two ways to get an account.
+
+**1. Test hook (what the automated tests use).** With `EVAL_ENDPOINTS_ENABLED=true`, one call creates
+riders, restaurants and customers near a point and returns a ready-made token for each.
+These accounts have no password.
+
+```bash
+curl -X POST http://localhost:3000/api/eval/actors \
+  -H 'content-type: application/json' \
+  -d '{"riders":2,"restaurants":1,"customers":2,"near":{"lat":18.5204,"lng":73.8567},"rider_capacity":2}'
+# -> {"riders":[{"id","token","capacity"}],"restaurants":[{"id","token"}],"customers":[{"id","token"}]}
+```
+
+Send a token as `Authorization: Bearer <token>`. A restaurant's `id` is the restaurant itself
+(use it as `restaurant_id` on an order); its token belongs to the restaurant's owner.
+
+**2. Register and sign in.**
+
+```bash
+curl -X POST http://localhost:3000/api/auth/register -H 'content-type: application/json' \
+  -d '{"role":"CUSTOMER","name":"Asha","email":"asha@example.com","password":"a-good-password"}'
+
+curl -X POST http://localhost:3000/api/auth/login -H 'content-type: application/json' \
+  -d '{"email":"asha@example.com","password":"a-good-password"}'
+```
+
+Roles that can self-register: `CUSTOMER`, `RIDER`, and `RESTAURANT` (which also needs a
+`restaurant` object with `name`, `lat`, `lng`). Admins cannot self-register.
+
+**Admin:** created at startup from `ADMIN_EMAIL` and `ADMIN_PASSWORD`. With the values from
+`.env.example`, that is `admin@example.com` / `change-me`; change them for any real deployment.
+
+_Live deployment credentials: to be added._
+
+## API overview
+
+All routes are under `/api`, except `/health`, `/health/ready` and the docs. Every route needs a
+bearer token unless it is marked public. The full, current list with request and response
+shapes is in Swagger UI at `/docs`.
+
+| Method and path | Who | Status |
+| --- | --- | --- |
+| `POST /api/auth/register` | public | Done |
+| `POST /api/auth/login` | public | Done |
+| `GET /api/auth/me` | any signed-in user | Done |
+| `POST /api/eval/actors` | public, only when the flag is on | Done |
+| `GET /health`, `GET /health/ready` | public | Done |
+| `POST /api/orders` (needs `Idempotency-Key`) | customer | Planned |
+| `GET /api/orders/:id` | owner, restaurant, assigned rider, admin | Planned |
+| `POST /api/orders/:id/status` | per transition rules | Planned |
+| `GET /api/orders/:id/track` (SSE) | order owner, admin | Planned |
+| `POST /api/riders/:id/location` | that rider | Planned |
+| `GET /api/riders/:id/offers` | that rider | Planned |
+| `POST /api/riders/:id/offers/:offerId/accept` | that rider | Planned |
+| `POST /api/payments/webhook` | signed by the payment provider | Planned |
+| `POST /api/support/ask` | customer, admin | Planned |
+
+Every error has the same shape. Branch on `code`, not `message`:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_FAILED",
+    "message": "Request validation failed",
+    "details": { "errors": [{ "field": "email", "message": "Invalid email address" }] },
+    "request_id": "req_8f2c4a91d03b7e65"
+  }
+}
+```
+
+The same `request_id` is sent in the `X-Request-Id` response header. Send your own
+`X-Request-Id` to have it echoed back.
+
+## Testing
+
+```bash
+cd backend
+npm test           # unit tests, no services required
+npm run test:e2e   # needs PostgreSQL and Redis from .env
+```
+
+The end-to-end tests use the real database and remove everything they create. Unit tests
+cover validation, the error format, guards and roles, password hashing, health checks and
+configuration. Dispatch race tests (G1) and the simulator (G2) will be added with the
+dispatch work.
+
+## Project layout
+
+```
+backend/
+  prisma/              schema.prisma and migrations (includes hand-written constraints)
+  src/
+    auth/              register, login, JWT, global auth and role guards, admin seed
+    common/            error filter and codes, request id, validation pipe, swagger setup, geo helpers
+    config/            environment schema and validation
+    db/                PrismaService (PostgreSQL)
+    redis/             RedisService (ioredis)
+    health/            liveness and readiness
+    eval/              POST /api/eval/actors test hook
+    generated/         Prisma client (generated on install, not committed)
+  test/                end-to-end tests
+```
+
+## Known limitations
+
+- Roles are read from the signed token, with no database lookup per request. A role change or a
+  deleted account takes effect when the token expires (default 1 day). This keeps rider location
+  pings free of database reads.
+- Sign-in is not rate limited yet.
+- `eslint`/`oxlint` could not run on the development machine (a Windows policy blocks the native
+  binary), so linting is not part of the checks so far. Types are checked by `npm run build`.
+- No hosting yet; the live link is added once chosen.
+
+## AI usage log
+
+**Tools.** Claude Code (Anthropic), with the Claude Opus 5.5 and Sonnet 5.5 models, in the terminal
+and VS Code. Used for planning, writing code and tests, and running checks.
+
+**Working rules.**
+
+- The assistant proposes and writes. Choices that are mine to make (stack, providers, hosting, what goes in the repository) are put to me as options.
+- Every change is checked by running it: unit tests, end-to-end tests against the real PostgreSQL and Redis, and for server behaviour the built app started and called by hand.
+- Each commit message carries its number so this log can point at it. The log is updated in the same commit as the change it describes.
+
+### Log
+
+| Commit | Area | What the AI did | How it was checked | Decisions, corrections, and where AI guidance was not followed |
+| --- | --- | --- | --- | --- |
+| (planning) | Plan | Read the brief's screenshots and wrote the build plan: module layout, order state machine, dispatch design, data model, API contract, day-by-day schedule. | Cross-checked against the brief's requirement list and scoring table. | NestJS with TypeScript was chosen by me from the options offered. Hosting and the LLM provider are deliberately undecided. The brief files stay out of the repository. |
+| initial | Scaffold | Ran the Nest CLI and installed the planned packages. | Build and the default test. | The CLI also wired in a telemetry package and added agent instruction files. The telemetry was removed; the agent files are kept out of git. PostgreSQL and Redis containers were set up by me. |
+| 00001 | Database | Drafted the Prisma schema and generated the first migration, then appended the rules Prisma cannot express: a unique index allowing one live offer per order, and CHECKs that keep a rider within capacity. | Inserted test rows inside a rolled-back transaction: a second live offer, an over-capacity rider and a negative counter were all rejected; a new offer after an expiry was allowed. | Design choices from the plan: rider id equals user id, UUID keys generated by PostgreSQL, rider capacity defaulting to 2 (the value in the brief's test hook). |
+| 00002 | Config | Wrote the environment schema with zod and the config module. | Unit tests on every rule; booted the app with a bad environment and saw it refuse to start. | The assistant ran a stray `git stash` that briefly hid my uncommitted edits. It restored them immediately and re-ran the tests; nothing was lost. |
+| 00003 | Errors | Wrote the error codes, the exception class, one global filter and the request-id middleware. | Tests through a real HTTP stack, including a crash message containing a password that must not leak. | A test showed that a malformed-JSON error had no request id, because the body parser runs before Nest middleware. The filter now assigns one as a fallback. |
+| 00004 | Validation | Added the global request validation pipe with field-level errors. | Tests for nested fields, null, coercion, strict schemas and a `__proto__` payload. | zod was used instead of class-validator, for consistency with the config schema. Unknown fields are stripped rather than rejected, on purpose: the automated tests send bodies we cannot see, and a 400 on an extra field could fail them. |
+| 00005 | Docs | Added Swagger at `/docs` and a decorator that documents the standard error body. | Tests on the generated document; started the built server and fetched `/docs`. | The first version failed the TypeScript build (a readonly array type). Vitest does not type-check, so only `npm run build` caught it. |
+| 00006 | Health | Added `/health` and `/health/ready`, the `/api` prefix, and the PostgreSQL and Redis services. | Unit and end-to-end tests; started the built server with Redis, then PostgreSQL, pointed at a dead port and watched readiness return 503. | `prisma generate` failed without `DATABASE_URL`, which would break installs on a host without it; it now uses a placeholder for generate only. A Redis warning printed an empty message; fixed. |
+| 00007 | Auth | Wrote register, login, `/me`, the JWT, a global auth guard and a roles guard, the admin seed, and the tests. | Unit tests for tokens (expired, forged, `alg:none`, odd claims), end-to-end tests against the real database, including six simultaneous sign-ups with one email, which gave one success and five conflicts. | The Nest CLI's bundled guidance recommends its first-party auth packages; that advice was not followed. `@nestjs/jwt` with our own short guards was kept, as in the plan, so the flow is easy to explain. Passwords use Node's built-in scrypt instead of bcrypt: it runs off the event loop and needs no native add-on. Roles come from the token, not a lookup, so location pings stay cheap. Admins cannot self-register. |
+| 00008 | Test hook | Wrote `POST /api/eval/actors`: places actors within 2 km, creates riders as ONLINE with the requested capacity, returns tokens. | Unit tests for the flag and validation; end-to-end tests including the scale test's size (100 riders, 300 customers) in one call. | One end-to-end test was flaky because it counted all users while other test files ran in parallel; scoped to the accounts it creates. A restaurant's returned `id` is the restaurant's own id, since that is what an order refers to. |
+
+### Where AI was not used
+
+- Setting up the PostgreSQL and Redis containers, and all git add, commit and push commands.
+- Choosing the stack, deferring the hosting and LLM provider decisions, and deciding what stays out of the repository.
+- Supplying the brief: the AI worked only from the screenshots I provided.
