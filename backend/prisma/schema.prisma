@@ -1,0 +1,228 @@
+// Tomato Live data model. Postgres is the source of truth; Redis only holds
+// hot state (rider positions, presence, queues). See the plan's "Data model".
+//
+// Constraints Prisma cannot express (partial unique index on offers, CHECKs on
+// riders) live in the migration SQL, not here.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------- enums
+
+enum Role {
+  CUSTOMER
+  RESTAURANT
+  RIDER
+  ADMIN
+
+  @@map("role")
+}
+
+enum OrderStatus {
+  PLACED
+  ACCEPTED
+  READY
+  PICKED_UP
+  DELIVERED
+  CANCELLED
+
+  @@map("order_status")
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+
+  @@map("payment_status")
+}
+
+enum RiderStatus {
+  ONLINE
+  OFFLINE
+
+  @@map("rider_status")
+}
+
+enum OfferStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+  CANCELLED
+
+  @@map("offer_status")
+}
+
+// ---------------------------------------------------------------- tables
+
+model User {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  role         Role
+  name         String
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  // Default drop-off point, used when an order does not carry one.
+  defaultLat   Float?   @map("default_lat")
+  defaultLng   Float?   @map("default_lng")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  restaurants Restaurant[]
+  rider       Rider?
+  orders      Order[]      @relation("CustomerOrders")
+  events      OrderEvent[]
+
+  @@map("users")
+}
+
+model Restaurant {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerUserId String   @map("owner_user_id") @db.Uuid
+  name        String
+  lat         Float
+  lng         Float
+  avgPrepMin  Int      @default(12) @map("avg_prep_min")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  owner  User    @relation(fields: [ownerUserId], references: [id])
+  orders Order[]
+
+  @@index([ownerUserId])
+  @@map("restaurants")
+}
+
+// One row per rider user; the primary key is the user id.
+// Capacity is enforced by conditional UPDATEs and a CHECK (see migration SQL):
+//   active_load + reserved <= capacity
+model Rider {
+  id           String      @id @db.Uuid
+  capacity     Int         @default(2)
+  // Orders accepted and not yet delivered.
+  activeLoad   Int         @default(0) @map("active_load")
+  // Slots held by PENDING offers.
+  reserved     Int         @default(0)
+  status       RiderStatus @default(OFFLINE)
+  lastOnlineAt DateTime?   @map("last_online_at") @db.Timestamptz(3)
+
+  user   User    @relation(fields: [id], references: [id])
+  orders Order[]
+  offers Offer[]
+
+  @@index([status])
+  @@map("riders")
+}
+
+model Order {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  customerId    String        @map("customer_id") @db.Uuid
+  restaurantId  String        @map("restaurant_id") @db.Uuid
+  riderId       String?       @map("rider_id") @db.Uuid
+  status        OrderStatus   @default(PLACED)
+  paymentStatus PaymentStatus @default(PENDING) @map("payment_status")
+  // [{ name, qty, price }]; total is computed server-side.
+  items         Json
+  total         Decimal       @db.Decimal(10, 2)
+  pickupLat     Float         @map("pickup_lat")
+  pickupLng     Float         @map("pickup_lng")
+  dropoffLat    Float         @map("dropoff_lat")
+  dropoffLng    Float         @map("dropoff_lng")
+  etaSeconds    Int?          @map("eta_seconds")
+  cancelReason  String?       @map("cancel_reason")
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  acceptedAt    DateTime?     @map("accepted_at") @db.Timestamptz(3)
+  readyAt       DateTime?     @map("ready_at") @db.Timestamptz(3)
+  pickedUpAt    DateTime?     @map("picked_up_at") @db.Timestamptz(3)
+  deliveredAt   DateTime?     @map("delivered_at") @db.Timestamptz(3)
+  cancelledAt   DateTime?     @map("cancelled_at") @db.Timestamptz(3)
+
+  customer   User         @relation("CustomerOrders", fields: [customerId], references: [id])
+  restaurant Restaurant   @relation(fields: [restaurantId], references: [id])
+  rider      Rider?       @relation(fields: [riderId], references: [id])
+  events     OrderEvent[]
+  offers     Offer[]
+
+  @@index([status])
+  @@index([riderId])
+  @@index([customerId, createdAt])
+  @@index([restaurantId, status])
+  @@map("orders")
+}
+
+// Append-only timeline. Feeds tracking, AI support and delay classification.
+model OrderEvent {
+  id         Int          @id @default(autoincrement())
+  orderId    String       @map("order_id") @db.Uuid
+  // e.g. STATUS_CHANGED, PAYMENT_RECEIVED, OFFER_CREATED, OFFER_EXPIRED,
+  // RIDER_ASSIGNED, NO_RIDER_AVAILABLE
+  type       String
+  fromStatus OrderStatus? @map("from_status")
+  toStatus   OrderStatus? @map("to_status")
+  actorId    String?      @map("actor_id") @db.Uuid
+  payload    Json?
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id])
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([orderId, id])
+  @@map("order_events")
+}
+
+// Dispatch offers. At most one live (PENDING or ACCEPTED) offer per order is
+// enforced by a partial unique index in the migration SQL.
+model Offer {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId     String      @map("order_id") @db.Uuid
+  riderId     String      @map("rider_id") @db.Uuid
+  status      OfferStatus @default(PENDING)
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt   DateTime    @map("expires_at") @db.Timestamptz(3)
+  respondedAt DateTime?   @map("responded_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id])
+  rider Rider @relation(fields: [riderId], references: [id])
+
+  // A rider is never offered the same order twice.
+  @@unique([orderId, riderId])
+  @@index([riderId, status])
+  @@index([status, expiresAt])
+  @@map("offers")
+}
+
+// POST /api/orders replay protection, scoped per customer.
+model IdempotencyKey {
+  customerId   String   @map("customer_id") @db.Uuid
+  key          String
+  // SHA-256 of the canonical request body.
+  requestHash  String   @map("request_hash")
+  orderId      String?  @map("order_id") @db.Uuid
+  responseCode Int?     @map("response_code")
+  response     Json?
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@id([customerId, key])
+  @@index([createdAt])
+  @@map("idempotency_keys")
+}
+
+// Webhook dedupe. The primary key is the provider's event id, so a replayed
+// event hits a conflict. order_id is plain text: an event may name an order we
+// do not have, and we still want to record it.
+model PaymentEvent {
+  id         String   @id
+  type       String
+  orderId    String   @map("order_id")
+  amount     Decimal  @db.Decimal(10, 2)
+  // PROCESSED | ORDER_NOT_FOUND | AMOUNT_MISMATCH | IGNORED
+  outcome    String
+  receivedAt DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
+
+  @@index([orderId])
+  @@map("payment_events")
+}
