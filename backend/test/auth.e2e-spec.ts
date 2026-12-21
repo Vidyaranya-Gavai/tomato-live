@@ -8,8 +8,8 @@ import { setupApp } from '../src/app.setup.js';
 import { PrismaService } from '../src/db/prisma.service.js';
 
 // Runs against the real Postgres in .env. Every account it creates has an
-// "e2e-" email and is removed afterwards.
-const PREFIX = 'e2e-';
+// "e2e-auth-" email and is removed afterwards.
+const PREFIX = 'e2e-auth-';
 const newEmail = () => `${PREFIX}${randomUUID()}@example.test`;
 
 describe('auth (e2e)', () => {

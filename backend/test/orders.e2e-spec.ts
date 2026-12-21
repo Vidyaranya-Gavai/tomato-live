@@ -325,7 +325,7 @@ describe('POST /api/orders (e2e)', () => {
     });
 
     it('asks for a drop-off when the customer has no saved location', async () => {
-      const email = `e2e-${randomUUID()}@example.test`;
+      const email = `e2e-orders-${randomUUID()}@example.test`;
       const registered = await http
         .post('/api/auth/register')
         .send({ role: 'CUSTOMER', name: 'No Address', email, password: 'a-good-password' })

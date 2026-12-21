@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { latitude, longitude } from '../common/validation/geo.js';
+import { OrderStatus } from '../generated/prisma/enums.js';
 
 // The brief does not show the order body the automated tests send, so this is
 // deliberately forgiving: only `restaurant_id` is required, line items are optional,
@@ -22,3 +23,15 @@ export const createOrderSchema = z.object({
   dropoff: z.object({ lat: latitude, lng: longitude }).optional(),
 });
 export type CreateOrderBody = z.infer<typeof createOrderSchema>;
+
+// Case-insensitive, so "accepted" works as well as "ACCEPTED". Any real status is
+// accepted here; whether the move is LEGAL is the state machine's decision (409),
+// not a validation error (400).
+const orderStatus = z.string().trim().toUpperCase().pipe(z.enum(Object.values(OrderStatus) as [OrderStatus, ...OrderStatus[]]));
+
+export const changeStatusSchema = z.object({
+  status: orderStatus,
+  // Why, for cancellations. Kept on the order and in its timeline.
+  reason: z.string().trim().min(1).max(500).optional(),
+});
+export type ChangeStatusBody = z.infer<typeof changeStatusSchema>;

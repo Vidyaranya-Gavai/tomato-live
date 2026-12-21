@@ -29,7 +29,7 @@ Status is updated in the same commit as the work it describes.
 | Ref | Feature | Status | Notes |
 | --- | --- | --- | --- |
 | M1 | Auth and roles (customer, restaurant, rider, admin), JWT, input validation, one error format | Done | Login throttling still to do |
-| M2 | Order state machine, idempotent order creation | In progress | Idempotent `POST /api/orders` is done; the state machine and status endpoint are next |
+| M2 | Order state machine, idempotent order creation | Done | Every transition rule is in one table. A move to READY does not start dispatch yet (M4) |
 | M3 | Rider locations in Redis GEO, offline after 60 s of silence | Planned | |
 | M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Planned | Database guards for both rules are already in the migration |
 | M5 | Live tracking over SSE with an updating ETA | Planned | |
@@ -166,8 +166,8 @@ shapes is in Swagger UI at `/docs`.
 | `POST /api/eval/actors` | public, only when the flag is on | Done |
 | `GET /health`, `GET /health/ready` | public | Done |
 | `POST /api/orders` (needs `Idempotency-Key`) | customer | Done |
-| `GET /api/orders/:id` | owner, restaurant, assigned rider, admin | Planned |
-| `POST /api/orders/:id/status` | per transition rules | Planned |
+| `GET /api/orders/:id` | owner, restaurant, assigned rider, admin | Done |
+| `POST /api/orders/:id/status` | per transition rules | Done |
 | `GET /api/orders/:id/track` (SSE) | order owner, admin | Planned |
 | `POST /api/riders/:id/location` | that rider | Planned |
 | `GET /api/riders/:id/offers` | that rider | Planned |
@@ -260,6 +260,8 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00008 | Test hook | Wrote `POST /api/eval/actors`: places actors within 2 km, creates riders as ONLINE with the requested capacity, returns tokens. | Unit tests for the flag and validation; end-to-end tests including the scale test's size (100 riders, 300 customers) in one call. | One end-to-end test was flaky because it counted all users while other test files ran in parallel; scoped to the accounts it creates. A restaurant's returned `id` is the restaurant's own id, since that is what an order refers to. |
 
 | 00010 | Orders | Wrote `POST /api/orders`: the `Idempotency-Key` handling, pricing, the order mapper and the tests. The key is claimed with `INSERT ... ON CONFLICT DO NOTHING` inside one transaction, so a simultaneous duplicate waits and then replays the stored response. | Unit tests for key parsing, canonical hashing and pricing. End-to-end tests on the real database: 15 identical requests at once gave one order; six different bodies on one key gave one 201 and five 422s. Those two tests were also run against a deliberately naive read-then-insert version to confirm they fail on it; the real code was then restored. | The brief does not show the order body the tests send, so the schema is forgiving: only `restaurant_id` is required, `qty` or `quantity` both work, unknown fields are ignored. Money is computed in whole paise to avoid float error. A failed attempt (such as an unknown restaurant) does not use up the key. One AI-written pricing test used the wrong numbers for the limit; the code was right and the test was fixed. |
+
+| 00012 | State machine | Wrote the transition table (one place for every rule), `POST /api/orders/:id/status`, `GET /api/orders/:id`, the cancellation side effects (a cancelled order releases the rider's reserved slot or load) and the tests. A move is a compare-and-set: `UPDATE ... WHERE id = ? AND status = <status just read>`, so only one of two simultaneous requests can win. | End-to-end tests on the real database: all 36 from/to pairs through the API (legal ones succeed, the rest are 409 with the allowed next states), who may do what, payment and rider guards, and races (10 identical accepts, accept against cancel, double delivery). With the compare-and-set removed, the three race tests fail; with it restored they pass. | Decided by me: a malformed id returns 404, not 400. Also 404, not 403, for an order the caller is not part of, so ids cannot be probed. Cancellation rules follow the plan (customer only while PLACED, restaurant until READY, admin after that, nobody once picked up). Locks are always taken in the order order row, offers, riders, to avoid deadlocks. The tests found two things: one test file deleted another file's test admin, which exposed a real bug (a valid token for a deleted account got a 500, now a 401); and the "10 identical moves" test was too weak until it ran several rounds. |
 
 ### Where AI was not used
 
