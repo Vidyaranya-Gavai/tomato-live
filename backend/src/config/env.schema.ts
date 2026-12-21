@@ -34,6 +34,10 @@ export const envSchema = z
         message: 'REDIS_URL must start with redis:// or rediss://',
       }),
 
+    // Optional bootstrap admin. Created on startup if no user has this email yet.
+    ADMIN_EMAIL: z.email().optional(),
+    ADMIN_PASSWORD: z.string().min(8, 'ADMIN_PASSWORD must be at least 8 characters').optional(),
+
     JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
     // Seconds-based duration such as 30m, 12h or 1d.
     JWT_EXPIRES_IN: z
@@ -54,6 +58,20 @@ export const envSchema = z
     RIDER_OFFLINE_AFTER_SECONDS: positiveInt.default(60),
   })
   .superRefine((env, ctx) => {
+    if ((env.ADMIN_EMAIL === undefined) !== (env.ADMIN_PASSWORD === undefined)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ADMIN_EMAIL'],
+        message: 'Set both ADMIN_EMAIL and ADMIN_PASSWORD, or neither',
+      });
+    }
+    if (env.NODE_ENV === 'production' && env.ADMIN_PASSWORD && PLACEHOLDER_SECRETS.has(env.ADMIN_PASSWORD)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ADMIN_PASSWORD'],
+        message: 'ADMIN_PASSWORD is still a placeholder; set a real password in production',
+      });
+    }
     if (env.NODE_ENV === 'production' && PLACEHOLDER_SECRETS.has(env.JWT_SECRET)) {
       ctx.addIssue({
         code: 'custom',

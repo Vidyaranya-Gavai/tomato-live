@@ -1,5 +1,6 @@
 import { Controller, Get, Logger } from '@nestjs/common';
 import { ApiOkResponse, ApiTags } from '@nestjs/swagger';
+import { Public } from '../auth/auth.decorators.js';
 import { withTimeout } from '../common/with-timeout.js';
 import { AppException } from '../common/errors/app.exception.js';
 import { ApiErrorResponses } from '../common/swagger/api-error-responses.decorator.js';
@@ -12,6 +13,7 @@ type CheckResult = 'up' | 'down';
 
 // Outside the /api prefix on purpose (see app.setup.ts): load balancers and
 // uptime monitors expect probes at a fixed, unversioned path.
+@Public()
 @ApiTags('health')
 @Controller('health')
 export class HealthController {

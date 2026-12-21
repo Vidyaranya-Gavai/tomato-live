@@ -77,6 +77,26 @@ describe('envSchema', () => {
     expect(issuePaths(parse({ ...placeholder, NODE_ENV: 'production' }))).toContain('JWT_SECRET');
   });
 
+  it('requires ADMIN_EMAIL and ADMIN_PASSWORD together', () => {
+    expect(parse().success).toBe(true);
+    expect(parse({ ADMIN_EMAIL: 'a@b.co', ADMIN_PASSWORD: 'a-long-password' }).success).toBe(true);
+    expect(parse({ ADMIN_EMAIL: 'a@b.co' }).success).toBe(false);
+    expect(parse({ ADMIN_PASSWORD: 'a-long-password' }).success).toBe(false);
+  });
+
+  it('rejects a malformed or weak admin account', () => {
+    expect(issuePaths(parse({ ADMIN_EMAIL: 'nope', ADMIN_PASSWORD: 'a-long-password' }))).toContain('ADMIN_EMAIL');
+    expect(issuePaths(parse({ ADMIN_EMAIL: 'a@b.co', ADMIN_PASSWORD: 'short' }))).toContain('ADMIN_PASSWORD');
+  });
+
+  it('rejects a placeholder admin password only in production', () => {
+    const admin = { ADMIN_EMAIL: 'a@b.co', ADMIN_PASSWORD: 'change-me' };
+    expect(parse({ ...admin, NODE_ENV: 'development' }).success).toBe(true);
+    expect(issuePaths(parse({ ...admin, NODE_ENV: 'production', JWT_SECRET: 'a-real-production-secret' }))).toContain(
+      'ADMIN_PASSWORD',
+    );
+  });
+
   it('rejects an unknown PROCESS_ROLE', () => {
     expect(issuePaths(parse({ PROCESS_ROLE: 'everything' }))).toContain('PROCESS_ROLE');
   });
