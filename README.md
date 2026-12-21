@@ -29,7 +29,7 @@ Status is updated in the same commit as the work it describes.
 | Ref | Feature | Status | Notes |
 | --- | --- | --- | --- |
 | M1 | Auth and roles (customer, restaurant, rider, admin), JWT, input validation, one error format | Done | Login throttling still to do |
-| M2 | Order state machine, idempotent order creation | Planned | Schema and indexes are in place |
+| M2 | Order state machine, idempotent order creation | In progress | Idempotent `POST /api/orders` is done; the state machine and status endpoint are next |
 | M3 | Rider locations in Redis GEO, offline after 60 s of silence | Planned | |
 | M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Planned | Database guards for both rules are already in the migration |
 | M5 | Live tracking over SSE with an updating ETA | Planned | |
@@ -165,7 +165,7 @@ shapes is in Swagger UI at `/docs`.
 | `GET /api/auth/me` | any signed-in user | Done |
 | `POST /api/eval/actors` | public, only when the flag is on | Done |
 | `GET /health`, `GET /health/ready` | public | Done |
-| `POST /api/orders` (needs `Idempotency-Key`) | customer | Planned |
+| `POST /api/orders` (needs `Idempotency-Key`) | customer | Done |
 | `GET /api/orders/:id` | owner, restaurant, assigned rider, admin | Planned |
 | `POST /api/orders/:id/status` | per transition rules | Planned |
 | `GET /api/orders/:id/track` (SSE) | order owner, admin | Planned |
@@ -227,6 +227,8 @@ backend/
   deleted account takes effect when the token expires (default 1 day). This keeps rider location
   pings free of database reads.
 - Sign-in is not rate limited yet.
+- Idempotency keys are kept indefinitely. A cleanup that drops keys older than 24 hours is planned with the background sweepers.
+- There is no menu or catalogue, so item prices in an order come from the caller; the server only does the arithmetic.
 - `eslint`/`oxlint` could not run on the development machine (a Windows policy blocks the native
   binary), so linting is not part of the checks so far. Types are checked by `npm run build`.
 - No hosting yet; the live link is added once chosen.
@@ -256,6 +258,8 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00006 | Health | Added `/health` and `/health/ready`, the `/api` prefix, and the PostgreSQL and Redis services. | Unit and end-to-end tests; started the built server with Redis, then PostgreSQL, pointed at a dead port and watched readiness return 503. | `prisma generate` failed without `DATABASE_URL`, which would break installs on a host without it; it now uses a placeholder for generate only. A Redis warning printed an empty message; fixed. |
 | 00007 | Auth | Wrote register, login, `/me`, the JWT, a global auth guard and a roles guard, the admin seed, and the tests. | Unit tests for tokens (expired, forged, `alg:none`, odd claims), end-to-end tests against the real database, including six simultaneous sign-ups with one email, which gave one success and five conflicts. | The Nest CLI's bundled guidance recommends its first-party auth packages; that advice was not followed. `@nestjs/jwt` with our own short guards was kept, as in the plan, so the flow is easy to explain. Passwords use Node's built-in scrypt instead of bcrypt: it runs off the event loop and needs no native add-on. Roles come from the token, not a lookup, so location pings stay cheap. Admins cannot self-register. |
 | 00008 | Test hook | Wrote `POST /api/eval/actors`: places actors within 2 km, creates riders as ONLINE with the requested capacity, returns tokens. | Unit tests for the flag and validation; end-to-end tests including the scale test's size (100 riders, 300 customers) in one call. | One end-to-end test was flaky because it counted all users while other test files ran in parallel; scoped to the accounts it creates. A restaurant's returned `id` is the restaurant's own id, since that is what an order refers to. |
+
+| 00010 | Orders | Wrote `POST /api/orders`: the `Idempotency-Key` handling, pricing, the order mapper and the tests. The key is claimed with `INSERT ... ON CONFLICT DO NOTHING` inside one transaction, so a simultaneous duplicate waits and then replays the stored response. | Unit tests for key parsing, canonical hashing and pricing. End-to-end tests on the real database: 15 identical requests at once gave one order; six different bodies on one key gave one 201 and five 422s. Those two tests were also run against a deliberately naive read-then-insert version to confirm they fail on it; the real code was then restored. | The brief does not show the order body the tests send, so the schema is forgiving: only `restaurant_id` is required, `qty` or `quantity` both work, unknown fields are ignored. Money is computed in whole paise to avoid float error. A failed attempt (such as an unknown restaurant) does not use up the key. One AI-written pricing test used the wrong numbers for the limit; the code was right and the test was fixed. |
 
 ### Where AI was not used
 
