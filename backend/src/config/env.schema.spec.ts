@@ -30,6 +30,8 @@ describe('envSchema', () => {
       OFFER_TIMEOUT_SECONDS: 30,
       RIDER_OFFLINE_AFTER_SECONDS: 60,
       PRESENCE_SWEEP_INTERVAL_SECONDS: 10,
+      DISPATCH_RETRY_SECONDS: 5,
+      QUEUE_PREFIX: 'tomato',
       RATE_LIMIT_ENABLED: true,
       RATE_LIMIT_PER_MINUTE: 600,
       TRUST_PROXY_HOPS: 0,
@@ -116,6 +118,24 @@ describe('envSchema', () => {
     ['TRUST_PROXY_HOPS', '11'],
     ['TRUST_PROXY_HOPS', '1.5'],
     ['RATE_LIMIT_ENABLED', 'maybe'],
+  ])('rejects %s=%s', (key, value) => {
+    expect(issuePaths(parse({ [key]: value }))).toContain(key);
+  });
+
+  it('parses the dispatch and queue settings', () => {
+    expect(parse({ DISPATCH_RETRY_SECONDS: '2', QUEUE_PREFIX: 'tomato-e2e_1' }).data).toMatchObject({
+      DISPATCH_RETRY_SECONDS: 2,
+      QUEUE_PREFIX: 'tomato-e2e_1',
+    });
+  });
+
+  it.each([
+    ['DISPATCH_RETRY_SECONDS', '0'],
+    ['DISPATCH_RETRY_SECONDS', 'soon'],
+    ['QUEUE_PREFIX', ''],
+    // A colon would collide with the separator BullMQ uses inside its Redis keys.
+    ['QUEUE_PREFIX', 'a:b'],
+    ['QUEUE_PREFIX', 'with space'],
   ])('rejects %s=%s', (key, value) => {
     expect(issuePaths(parse({ [key]: value }))).toContain(key);
   });

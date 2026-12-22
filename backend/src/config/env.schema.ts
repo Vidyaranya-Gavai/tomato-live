@@ -67,6 +67,15 @@ export const envSchema = z
     RIDER_OFFLINE_AFTER_SECONDS: positiveInt.default(60),
     // How often the background job marks silent riders offline.
     PRESENCE_SWEEP_INTERVAL_SECONDS: positiveInt.default(10),
+    // How long dispatch waits before looking again for an order that found no free rider.
+    DISPATCH_RETRY_SECONDS: positiveInt.default(5),
+
+    // Prefix for every queue key in Redis. Several deployments (or a test run and a dev
+    // server) can share one Redis without consuming each other's jobs by using different ones.
+    QUEUE_PREFIX: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]+$/, 'QUEUE_PREFIX may only contain letters, digits, - and _')
+      .default('tomato'),
   })
   .superRefine((env, ctx) => {
     if ((env.ADMIN_EMAIL === undefined) !== (env.ADMIN_PASSWORD === undefined)) {

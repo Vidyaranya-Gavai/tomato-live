@@ -8,6 +8,7 @@ import { HealthModule } from './health/health.module.js';
 import { LocationModule } from './location/location.module.js';
 import { OrdersModule } from './orders/orders.module.js';
 import { PaymentsModule } from './payments/payments.module.js';
+import { QueueModule } from './queue/queue.module.js';
 import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 import { RedisModule } from './redis/redis.module.js';
 import { RidersModule } from './riders/riders.module.js';
@@ -18,6 +19,7 @@ import { RidersModule } from './riders/riders.module.js';
     CommonModule,
     DbModule,
     RedisModule,
+    QueueModule,
     AuthModule,
     // After AuthModule: its global guard needs the signed-in user (see RateLimitModule).
     RateLimitModule,

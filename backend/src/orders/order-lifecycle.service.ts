@@ -1,7 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import type { AuthUser } from '../auth/auth.types.js';
 import { AppException } from '../common/errors/app.exception.js';
 import { PrismaService } from '../db/prisma.service.js';
+import { DispatchQueue } from '../dispatch/dispatch.queue.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { OrderStatus } from '../generated/prisma/enums.js';
 import { allowedNext, capacitiesOf, findRule } from './order-state-machine.js';
@@ -25,7 +26,12 @@ const withOwner = { restaurant: { select: { ownerUserId: true } } } as const;
 
 @Injectable()
 export class OrderLifecycleService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(OrderLifecycleService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly dispatchQueue: DispatchQueue,
+  ) {}
 
   // An order is visible to its customer, its restaurant's owner, its assigned rider
   // and admins. For anyone else it does not exist, so a stranger cannot even
@@ -53,7 +59,7 @@ export class OrderLifecycleService {
   async changeStatus(user: AuthUser, orderId: string, body: ChangeStatusBody): Promise<OrderJson> {
     const to = body.status;
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({ where: { id: orderId }, include: withOwner });
       const capacities = order ? capacitiesOf(user, this.parties(order)) : undefined;
       if (!order || !capacities || capacities.size === 0) throw orderNotFound();
@@ -129,6 +135,24 @@ export class OrderLifecycleService {
       const updated = await tx.order.findUniqueOrThrow({ where: { id: orderId } });
       return toOrderJson(updated);
     }, TX_OPTIONS);
+
+    // A READY order needs a rider. This runs after the transaction has committed, so the worker
+    // that picks the job up is certain to see the order as READY. The request only queues the
+    // work and returns; it never waits for a rider to be found.
+    if (to === 'READY') await this.requestDispatch(orderId);
+    return updated;
+  }
+
+  // The order is already READY and committed, so a queue that is down must not fail the request
+  // or undo anything. The recovery sweep finds READY orders that have no rider and queues them.
+  private async requestDispatch(orderId: string): Promise<void> {
+    try {
+      await this.dispatchQueue.enqueueDispatch(orderId);
+    } catch (error) {
+      this.logger.warn(
+        `Could not queue dispatch for order ${orderId}; the recovery sweep will pick it up: ${error instanceof Error ? error.message : error}`,
+      );
+    }
   }
 
   // A cancelled order must not keep a rider's capacity tied up. Any live offer is
