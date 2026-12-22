@@ -4,6 +4,7 @@ import { Public } from '../auth/auth.decorators.js';
 import { withTimeout } from '../common/with-timeout.js';
 import { AppException } from '../common/errors/app.exception.js';
 import { ApiErrorResponses } from '../common/swagger/api-error-responses.decorator.js';
+import { SkipRateLimit } from '../rate-limit/rate-limit.decorators.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { RedisService } from '../redis/redis.service.js';
 
@@ -14,6 +15,8 @@ type CheckResult = 'up' | 'down';
 // Outside the /api prefix on purpose (see app.setup.ts): load balancers and
 // uptime monitors expect probes at a fixed, unversioned path.
 @Public()
+// Probes come from the platform every few seconds; they must never be refused.
+@SkipRateLimit()
 @ApiTags('health')
 @Controller('health')
 export class HealthController {

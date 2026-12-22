@@ -1,12 +1,16 @@
 import { Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ApiHeader, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Public } from '../auth/auth.decorators.js';
+import { SkipRateLimit } from '../rate-limit/rate-limit.decorators.js';
 import { ApiErrorResponses } from '../common/swagger/api-error-responses.decorator.js';
 import { type WebhookEvent, webhookEventSchema } from './payments.schemas.js';
 import { PaymentsService, type WebhookResult } from './payments.service.js';
 import { WebhookSignatureGuard } from './webhook-signature.guard.js';
 
 @ApiTags('payments')
+// The provider is authenticated by its signature and retries until it gets a 2xx, so a
+// legitimate payment event must never be refused with a 429.
+@SkipRateLimit()
 @Controller('payments')
 export class PaymentsController {
   constructor(private readonly payments: PaymentsService) {}

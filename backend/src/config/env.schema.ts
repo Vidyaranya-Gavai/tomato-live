@@ -53,6 +53,15 @@ export const envSchema = z
     // Enables POST /api/eval/actors for the automated test harness.
     EVAL_ENDPOINTS_ENABLED: booleanFlag.default(false),
 
+    // Rate limiting. The global limit is per caller (signed-in user, otherwise client IP).
+    // Stricter limits on sign-in, sign-up and the eval hook are fixed in code.
+    RATE_LIMIT_ENABLED: booleanFlag.default(true),
+    RATE_LIMIT_PER_MINUTE: positiveInt.default(600),
+    // How many reverse proxies sit in front of the app (a platform's load balancer is 1).
+    // Behind one, every request appears to come from the proxy unless this is set, and
+    // all clients would then share a single rate-limit bucket.
+    TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
+
     // Dispatch timings from the brief: 30 s to accept, 60 s silence = offline.
     OFFER_TIMEOUT_SECONDS: positiveInt.default(30),
     RIDER_OFFLINE_AFTER_SECONDS: positiveInt.default(60),

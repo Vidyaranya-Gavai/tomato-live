@@ -17,10 +17,11 @@ Built solo for the Round 2 backend build, using NestJS, PostgreSQL and Redis.
 3. [Configuration](#configuration)
 4. [Test logins](#test-logins)
 5. [API overview](#api-overview)
-6. [Testing](#testing)
-7. [Project layout](#project-layout)
-8. [Known limitations](#known-limitations)
-9. [AI usage log](#ai-usage-log)
+6. [Rate limits](#rate-limits)
+7. [Testing](#testing)
+8. [Project layout](#project-layout)
+9. [Known limitations](#known-limitations)
+10. [AI usage log](#ai-usage-log)
 
 ## Feature status
 
@@ -37,7 +38,7 @@ Status is updated in the same commit as the work it describes.
 | M7 | AI support: `POST /api/support/ask`, delay classification | Planned | LLM provider not chosen yet |
 | G1 | Integration tests for dispatch races | Planned | |
 | G2 | Simulator: 200 orders, 100 moving riders | Planned | |
-| Bonus | Batching two orders, surge-aware assignment, rate limiting | Planned | |
+| Bonus | Batching two orders, surge-aware assignment, rate limiting | In progress | Rate limiting is done; batching and surge-aware assignment are planned |
 
 Test hooks required by the automated tests:
 
@@ -111,6 +112,9 @@ the template; `.env` itself is never committed.
 | `NODE_ENV` | no | `development` | `development`, `test` or `production` |
 | `PROCESS_ROLE` | no | `all` | `all`, `api` or `worker`; lets the API and the dispatch worker run as separate processes later |
 | `WEBHOOK_TOLERANCE_SECONDS` | no | `300` | How old a signed webhook may be before it is rejected |
+| `RATE_LIMIT_ENABLED` | no | `true` | Master switch for rate limiting |
+| `RATE_LIMIT_PER_MINUTE` | no | `600` | Global request budget per caller per minute (see Rate limits) |
+| `TRUST_PROXY_HOPS` | no | `0` | Reverse proxies in front of the app. **Set to `1` behind a platform load balancer**, otherwise every client looks like the proxy and shares one rate-limit bucket |
 | `OFFER_TIMEOUT_SECONDS` | no | `30` | Time a rider has to accept an offer |
 | `RIDER_OFFLINE_AFTER_SECONDS` | no | `60` | Silence after which a rider is treated as offline |
 
@@ -204,6 +208,27 @@ Every error has the same shape. Branch on `code`, not `message`:
 The same `request_id` is sent in the `X-Request-Id` response header. Send your own
 `X-Request-Id` to have it echoed back.
 
+## Rate limits
+
+Counters live in Redis, so limits hold across restarts and across several instances. A caller is the signed-in user,
+otherwise the client IP (an IPv6 client counts as its whole /64 network).
+
+| What | Limit | Counted per |
+| --- | --- | --- |
+| Everything else (global budget, one counter shared by all routes) | `RATE_LIMIT_PER_MINUTE`, default 600 | user, or IP when not signed in |
+| `POST /api/auth/login` | 10 a minute | IP |
+| `POST /api/auth/register` | 30 a minute | IP |
+| `POST /api/eval/actors` | 30 a minute | IP |
+| `/health`, `/docs`, `POST /api/payments/webhook` | not limited | |
+
+Going over a limit returns **429** in the standard error format with the code `RATE_LIMITED`, `details.retry_after_seconds`, and a
+`Retry-After` header; the caller is then refused until that time has passed. Every other response carries
+`X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds) for the global budget. The window is fixed (it starts at
+the first request), so a client can briefly send up to twice the limit across a window boundary. The webhook is exempt because
+the provider is authenticated by its signature and retries any failed delivery, so refusing a real payment would lose it.
+
+If Redis is down the limiter **fails open**: requests are allowed and a warning is logged, rather than taking the API down with it.
+
 ## Testing
 
 ```bash
@@ -229,6 +254,9 @@ backend/
     db/                PrismaService (PostgreSQL)
     redis/             RedisService (ioredis)
     health/            liveness and readiness
+    rate-limit/        Redis-backed rate limiting (storage, guard, per-route limits)
+    payments/          payment webhook: HMAC signature check, idempotent payment handling
+    orders/            order creation, state machine, lifecycle
     eval/              POST /api/eval/actors test hook
     generated/         Prisma client (generated on install, not committed)
   test/                end-to-end tests
@@ -239,7 +267,7 @@ backend/
 - Roles are read from the signed token, with no database lookup per request. A role change or a
   deleted account takes effect when the token expires (default 1 day). This keeps rider location
   pings free of database reads.
-- Sign-in and the payment webhook are not rate limited yet.
+- Rate limits count per user or per IP. A flood of requests with a missing or invalid token is rejected (401) before it reaches the limiter, so it is not counted; that rejection is cheap. The sign-in limit is per IP, so one account guessed from many addresses is not stopped by it alone.
 - A payment that arrives for an order already cancelled is recorded as paid (the money did arrive) but does not revive the order. Refunds are not modelled.
 - Idempotency keys are kept indefinitely. A cleanup that drops keys older than 24 hours is planned with the background sweepers.
 - There is no menu or catalogue, so item prices in an order come from the caller; the server only does the arithmetic.
@@ -278,6 +306,8 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00012 | State machine | Wrote the transition table (one place for every rule), `POST /api/orders/:id/status`, `GET /api/orders/:id`, the cancellation side effects (a cancelled order releases the rider's reserved slot or load) and the tests. A move is a compare-and-set: `UPDATE ... WHERE id = ? AND status = <status just read>`, so only one of two simultaneous requests can win. | End-to-end tests on the real database: all 36 from/to pairs through the API (legal ones succeed, the rest are 409 with the allowed next states), who may do what, payment and rider guards, and races (10 identical accepts, accept against cancel, double delivery). With the compare-and-set removed, the three race tests fail; with it restored they pass. | Decided by me: a malformed id returns 404, not 400. Also 404, not 403, for an order the caller is not part of, so ids cannot be probed. Cancellation rules follow the plan (customer only while PLACED, restaurant until READY, admin after that, nobody once picked up). Locks are always taken in the order order row, offers, riders, to avoid deadlocks. The tests found two things: one test file deleted another file's test admin, which exposed a real bug (a valid token for a deleted account got a 500, now a 401); and the "10 identical moves" test was too weak until it ran several rounds. |
 
 | 00013 | Payments | Wrote the payment webhook: the HMAC signature check (a pure module), a guard that runs it before the body is used, the service that applies a payment, the tests, and a small script that sends a signed webhook. Signature is checked on the exact raw bytes, with a constant-time comparison and a 5-minute timestamp window. Events are made idempotent by claiming the provider's event id with `INSERT ... ON CONFLICT DO NOTHING` in the same transaction that applies the payment. | 32 unit tests on the signature module (including tampering, bad headers and the window edges) and 41 end-to-end tests on the real database playing the provider: forged, tampered, stale and replayed requests, 15 identical events at once, two different events paying one order at once, wrong amounts, unknown orders. With signature checking removed, 12 tests fail; with duplicate detection removed, 3 fail. The demo script was run against a live server. | Defaults I approved: a repeated event id returns 200 `duplicate` (not an error), and payment only marks the order PAID while the restaurant still accepts it. The AI chose to answer events it cannot apply (wrong amount, unknown order) with 200 `ignored` and record them, because a provider retries any non-2xx response forever; that choice is the one most worth questioning in the walkthrough. |
+
+| 00014 | Rate limiting | Wrote Redis-backed rate limiting on `@nestjs/throttler`: a storage class built on one atomic Lua script (check block, count the hit, start a block), a guard that counts per signed-in user or per IP, per-route limits for sign-in, sign-up and the eval hook, exemptions for health and the payment webhook, trusted-proxy support, and the tests. | 10 end-to-end tests of the Lua script on the real Redis (50 simultaneous hits: exactly 20 allowed, each with its own count; window and block expiry; a counter can never lose its expiry), 18 end-to-end tests through the HTTP layer, and unit tests for the fail-open behaviour. Three deliberate breakages were each caught (storage never blocks: 11 tests fail; webhook not exempt: 1; tracker ignores the user: 3). The built server was also run with the real defaults. | Defaults I approved: add rate limiting. The AI chose the numbers (600 a minute globally; login 10, sign-up 30, eval hook 30) and the policies (fail open when Redis is down; the webhook is never limited); both are worth questioning in the walkthrough. A first test run failed because that test's app had no raw-body option, so the webhook guard refused with its "expected a JSON body" error; that was the guard working as designed, and the test setup was fixed. Behind a proxy the limiter needs `TRUST_PROXY_HOPS`, which must be set on the deployment. |
 
 ### Where AI was not used
 

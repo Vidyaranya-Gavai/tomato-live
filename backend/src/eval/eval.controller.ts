@@ -1,6 +1,7 @@
 import { Body, Controller, Post, UseGuards } from '@nestjs/common';
 import { ApiCreatedResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Public } from '../auth/auth.decorators.js';
+import { LIMITS, RateLimit } from '../rate-limit/rate-limit.decorators.js';
 import { ApiErrorResponses } from '../common/swagger/api-error-responses.decorator.js';
 import { type CreateActorsBody, createActorsSchema } from './eval.schemas.js';
 import { EvalEnabledGuard } from './eval-enabled.guard.js';
@@ -13,6 +14,7 @@ export class EvalController {
 
   // Public on purpose: the automated tests call it before they have any credentials.
   @Public()
+  @RateLimit(LIMITS.evalActors)
   @UseGuards(EvalEnabledGuard)
   @Post('actors')
   @ApiOperation({
@@ -33,7 +35,7 @@ export class EvalController {
       },
     },
   })
-  @ApiErrorResponses(400, 404)
+  @ApiErrorResponses(400, 404, 429)
   createActors(@Body({ schema: createActorsSchema }) body: CreateActorsBody) {
     return this.evalService.createActors(body);
   }

@@ -29,6 +29,9 @@ describe('envSchema', () => {
       EVAL_ENDPOINTS_ENABLED: false,
       OFFER_TIMEOUT_SECONDS: 30,
       RIDER_OFFLINE_AFTER_SECONDS: 60,
+      RATE_LIMIT_ENABLED: true,
+      RATE_LIMIT_PER_MINUTE: 600,
+      TRUST_PROXY_HOPS: 0,
     });
   });
 
@@ -95,6 +98,25 @@ describe('envSchema', () => {
     expect(issuePaths(parse({ ...admin, NODE_ENV: 'production', JWT_SECRET: 'a-real-production-secret' }))).toContain(
       'ADMIN_PASSWORD',
     );
+  });
+
+  it('parses the rate limit settings', () => {
+    expect(parse({ RATE_LIMIT_ENABLED: 'false' }).data?.RATE_LIMIT_ENABLED).toBe(false);
+    expect(parse({ RATE_LIMIT_PER_MINUTE: '50', TRUST_PROXY_HOPS: '1' }).data).toMatchObject({
+      RATE_LIMIT_PER_MINUTE: 50,
+      TRUST_PROXY_HOPS: 1,
+    });
+  });
+
+  it.each([
+    ['RATE_LIMIT_PER_MINUTE', '0'],
+    ['RATE_LIMIT_PER_MINUTE', '-5'],
+    ['TRUST_PROXY_HOPS', '-1'],
+    ['TRUST_PROXY_HOPS', '11'],
+    ['TRUST_PROXY_HOPS', '1.5'],
+    ['RATE_LIMIT_ENABLED', 'maybe'],
+  ])('rejects %s=%s', (key, value) => {
+    expect(issuePaths(parse({ [key]: value }))).toContain(key);
   });
 
   it('rejects an unknown PROCESS_ROLE', () => {

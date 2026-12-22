@@ -7,10 +7,10 @@ import type { Env } from './config/env.schema.js';
 async function bootstrap() {
   // rawBody keeps the exact request bytes, which the payment webhook signature is computed over.
   const app = await NestFactory.create(AppModule, { rawBody: true });
-  setupApp(app);
+  const config = app.get<ConfigService<Env, true>>(ConfigService);
+  setupApp(app, { trustProxyHops: config.get('TRUST_PROXY_HOPS', { infer: true }) });
   // Close the database and Redis cleanly on SIGTERM (deploys, restarts).
   app.enableShutdownHooks();
-  const config = app.get<ConfigService<Env, true>>(ConfigService);
   await app.listen(config.get('PORT', { infer: true }));
 }
 await bootstrap();

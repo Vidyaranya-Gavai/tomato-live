@@ -1,6 +1,7 @@
 import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApiErrorResponses } from '../common/swagger/api-error-responses.decorator.js';
+import { LIMITS, RateLimit } from '../rate-limit/rate-limit.decorators.js';
 import { BEARER_AUTH } from '../common/swagger/setup-swagger.js';
 import { CurrentUser, Public } from './auth.decorators.js';
 import { loginSchema, type LoginBody, registerSchema, type RegisterBody } from './auth.schemas.js';
@@ -13,6 +14,7 @@ export class AuthController {
   constructor(private readonly auth: AuthService) {}
 
   @Public()
+  @RateLimit(LIMITS.register)
   @Post('register')
   @ApiOperation({
     summary: 'Create an account',
@@ -21,18 +23,19 @@ export class AuthController {
       'Admins cannot self-register. Returns a token, so the caller is signed in straight away.',
   })
   @ApiCreatedResponse({ description: 'Account created' })
-  @ApiErrorResponses(400, 409)
+  @ApiErrorResponses(400, 409, 429)
   register(@Body({ schema: registerSchema }) body: RegisterBody) {
     return this.auth.register(body);
   }
 
   @Public()
+  @RateLimit(LIMITS.login)
   @Post('login')
   // Signing in creates nothing, so 200 rather than 201.
   @HttpCode(200)
   @ApiOperation({ summary: 'Sign in with email and password' })
   @ApiOkResponse({ description: 'Signed in' })
-  @ApiErrorResponses(400, 401)
+  @ApiErrorResponses(400, 401, 429)
   login(@Body({ schema: loginSchema }) body: LoginBody) {
     return this.auth.login(body);
   }

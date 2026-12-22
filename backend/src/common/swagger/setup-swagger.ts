@@ -15,6 +15,9 @@ export function setupSwagger(app: INestApplication): void {
         'Authenticate with `POST /api/auth/login`, then send `Authorization: Bearer <token>`. ' +
           'Roles: customer, restaurant, rider, admin.',
         '',
+        'Rate limited: every caller gets a global request budget per minute, with stricter limits on sign-in, sign-up and the ' +
+          'test hook. Over the limit is 429 `RATE_LIMITED` with a `Retry-After` header (seconds); `X-RateLimit-*` headers show the budget.',
+        '',
         'Every error uses one shape: `{ "error": { "code", "message", "details?", "request_id" } }`. ' +
           'Branch on `code`, not `message`.',
       ].join('\n'),
