@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { TokenService } from '../auth/token.service.js';
 import { type LatLng, randomPointNear } from '../common/geo.js';
 import { PrismaService } from '../db/prisma.service.js';
+import { LocationService } from '../location/location.service.js';
 import type { Role } from '../generated/prisma/enums.js';
 import type { CreateActorsBody } from './eval.schemas.js';
 
@@ -32,6 +33,7 @@ export class EvalService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly tokens: TokenService,
+    private readonly location: LocationService,
   ) {}
 
   async createActors(input: CreateActorsBody): Promise<ActorsResult> {
@@ -82,6 +84,9 @@ export class EvalService {
         })),
       }),
     ]);
+
+    // Riders also need a position where dispatch looks for them (Redis), not just a row.
+    await this.location.seed(riders.map((r) => ({ id: r.id, lat: r.at.lat, lng: r.at.lng })));
 
     const tokenFor = async (id: string, role: Role) => (await this.tokens.issue({ id, role })).accessToken;
     return {

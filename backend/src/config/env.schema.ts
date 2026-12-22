@@ -65,6 +65,8 @@ export const envSchema = z
     // Dispatch timings from the brief: 30 s to accept, 60 s silence = offline.
     OFFER_TIMEOUT_SECONDS: positiveInt.default(30),
     RIDER_OFFLINE_AFTER_SECONDS: positiveInt.default(60),
+    // How often the background job marks silent riders offline.
+    PRESENCE_SWEEP_INTERVAL_SECONDS: positiveInt.default(10),
   })
   .superRefine((env, ctx) => {
     if ((env.ADMIN_EMAIL === undefined) !== (env.ADMIN_PASSWORD === undefined)) {

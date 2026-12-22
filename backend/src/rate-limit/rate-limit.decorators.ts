@@ -8,6 +8,9 @@ export const LIMITS = {
   register: 30,
   // Creates up to 1000 accounts per call and needs no credentials.
   evalActors: 30,
+  // A rider reports every 5 s (12 a minute). Generous, so a busy or compressed client is never
+  // refused, but a runaway loop is. Its own counter: pings never spend the global budget.
+  riderLocation: 120,
 } as const;
 
 const WINDOW_MS = 60_000;

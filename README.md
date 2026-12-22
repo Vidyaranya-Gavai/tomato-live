@@ -31,7 +31,7 @@ Status is updated in the same commit as the work it describes.
 | --- | --- | --- | --- |
 | M1 | Auth and roles (customer, restaurant, rider, admin), JWT, input validation, one error format | Done | Login throttling still to do |
 | M2 | Order state machine, idempotent order creation | Done | Every transition rule is in one table. A move to READY does not start dispatch yet (M4) |
-| M3 | Rider locations in Redis GEO, offline after 60 s of silence | Planned | |
+| M3 | Rider locations in Redis GEO, offline after 60 s of silence | Done | Pings, nearest-rider search and the offline sweeper. Dispatch (M4) uses the search next |
 | M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Planned | Database guards for both rules are already in the migration |
 | M5 | Live tracking over SSE with an updating ETA | Planned | |
 | M6 | Signed payment webhook, idempotent, order accepted only after payment | Done | Payment marks the order PAID; the restaurant then accepts it |
@@ -44,7 +44,7 @@ Test hooks required by the automated tests:
 
 | Hook | Status |
 | --- | --- |
-| `POST /api/eval/actors` (behind `EVAL_ENDPOINTS_ENABLED`) | Done |
+| `POST /api/eval/actors` (behind `EVAL_ENDPOINTS_ENABLED`; riders are placed in Redis, so dispatch can find them) | Done |
 | `GET /api/riders/:id/offers` | Planned |
 | `POST /api/payments/webhook` (HMAC-SHA256 `X-Signature`) | Done |
 
@@ -117,6 +117,7 @@ the template; `.env` itself is never committed.
 | `TRUST_PROXY_HOPS` | no | `0` | Reverse proxies in front of the app. **Set to `1` behind a platform load balancer**, otherwise every client looks like the proxy and shares one rate-limit bucket |
 | `OFFER_TIMEOUT_SECONDS` | no | `30` | Time a rider has to accept an offer |
 | `RIDER_OFFLINE_AFTER_SECONDS` | no | `60` | Silence after which a rider is treated as offline |
+| `PRESENCE_SWEEP_INTERVAL_SECONDS` | no | `10` | How often silent riders are marked offline |
 
 `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` and `DB_NAME` appear in `.env.example` for
 tools such as docker and psql. The app itself reads only `DATABASE_URL` and `DB_SCHEMA`.
@@ -186,7 +187,7 @@ shapes is in Swagger UI at `/docs`.
 | `GET /api/orders/:id` | owner, restaurant, assigned rider, admin | Done |
 | `POST /api/orders/:id/status` | per transition rules | Done |
 | `GET /api/orders/:id/track` (SSE) | order owner, admin | Planned |
-| `POST /api/riders/:id/location` | that rider | Planned |
+| `POST /api/riders/:id/location` | that rider | Done |
 | `GET /api/riders/:id/offers` | that rider | Planned |
 | `POST /api/riders/:id/offers/:offerId/accept` | that rider | Planned |
 | `POST /api/payments/webhook` | signed by the payment provider | Done |
@@ -208,6 +209,28 @@ Every error has the same shape. Branch on `code`, not `message`:
 The same `request_id` is sent in the `X-Request-Id` response header. Send your own
 `X-Request-Id` to have it echoed back.
 
+## Rider locations
+
+A rider reports their position about every 5 seconds:
+
+```bash
+curl -X POST http://localhost:3000/api/riders/<rider_id>/location -H "Authorization: Bearer <rider token>" \
+  -H 'content-type: application/json' -d '{"lat":18.53,"lng":73.86,"heading":90,"speed":5.5}'   # -> 204
+```
+
+Only `lat` and `lng` are required (`latitude`, `lon` and `longitude` also work). A rider can only report their own position.
+
+**How it is stored.** A ping is one atomic Redis script and never touches PostgreSQL: it updates a GEO set (`riders:geo`, for
+"who is near this point?"), a sorted set of last-heard times (`riders:lastseen`, for "who has gone quiet?") and a small hash per rider
+(their last position, heading, speed). A ping older than the stored one (by its `recorded_at`) is ignored, still with 204, so a delayed
+packet cannot move a rider backwards; a `recorded_at` more than 30 seconds in the future is rejected, because it would make every
+later ping look old.
+
+**Online and offline.** A rider is online while pinging. PostgreSQL's `riders.status` is written only when that changes: a rider's first
+ping marks them ONLINE, and a background job (every `PRESENCE_SWEEP_INTERVAL_SECONDS`) marks anyone silent for
+`RIDER_OFFLINE_AFTER_SECONDS` OFFLINE and removes them from the GEO set. The nearest-rider search also ignores a rider silent for longer than
+the window, even before the job has run. Only the latest position is kept, not a history.
+
 ## Rate limits
 
 Counters live in Redis, so limits hold across restarts and across several instances. A caller is the signed-in user,
@@ -219,6 +242,7 @@ otherwise the client IP (an IPv6 client counts as its whole /64 network).
 | `POST /api/auth/login` | 10 a minute | IP |
 | `POST /api/auth/register` | 30 a minute | IP |
 | `POST /api/eval/actors` | 30 a minute | IP |
+| `POST /api/riders/:id/location` | 120 a minute | rider (its own counter, so pings never spend the global budget) |
 | `/health`, `/docs`, `POST /api/payments/webhook` | not limited | |
 
 Going over a limit returns **429** in the standard error format with the code `RATE_LIMITED`, `details.retry_after_seconds`, and a
@@ -234,7 +258,7 @@ If Redis is down the limiter **fails open**: requests are allowed and a warning 
 ```bash
 cd backend
 npm test           # unit tests, no services required
-npm run test:e2e   # needs PostgreSQL and Redis from .env
+npm run test:e2e   # needs PostgreSQL and Redis from .env; the files run one after another
 ```
 
 The end-to-end tests use the real database and remove everything they create. Unit tests
@@ -254,6 +278,8 @@ backend/
     db/                PrismaService (PostgreSQL)
     redis/             RedisService (ioredis)
     health/            liveness and readiness
+    location/          Redis GEO store for rider positions, nearest-rider search, presence and the offline sweeper
+    riders/            POST /api/riders/:id/location
     rate-limit/        Redis-backed rate limiting (storage, guard, per-route limits)
     payments/          payment webhook: HMAC signature check, idempotent payment handling
     orders/            order creation, state machine, lifecycle
@@ -267,6 +293,7 @@ backend/
 - Roles are read from the signed token, with no database lookup per request. A role change or a
   deleted account takes effect when the token expires (default 1 day). This keeps rider location
   pings free of database reads.
+- Rider positions are kept only as the latest value in Redis, not as a history of the route. A track history would need a time-series store.
 - Rate limits count per user or per IP. A flood of requests with a missing or invalid token is rejected (401) before it reaches the limiter, so it is not counted; that rejection is cheap. The sign-in limit is per IP, so one account guessed from many addresses is not stopped by it alone.
 - A payment that arrives for an order already cancelled is recorded as paid (the money did arrive) but does not revive the order. Refunds are not modelled.
 - Idempotency keys are kept indefinitely. A cleanup that drops keys older than 24 hours is planned with the background sweepers.
@@ -308,6 +335,8 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00013 | Payments | Wrote the payment webhook: the HMAC signature check (a pure module), a guard that runs it before the body is used, the service that applies a payment, the tests, and a small script that sends a signed webhook. Signature is checked on the exact raw bytes, with a constant-time comparison and a 5-minute timestamp window. Events are made idempotent by claiming the provider's event id with `INSERT ... ON CONFLICT DO NOTHING` in the same transaction that applies the payment. | 32 unit tests on the signature module (including tampering, bad headers and the window edges) and 41 end-to-end tests on the real database playing the provider: forged, tampered, stale and replayed requests, 15 identical events at once, two different events paying one order at once, wrong amounts, unknown orders. With signature checking removed, 12 tests fail; with duplicate detection removed, 3 fail. The demo script was run against a live server. | Defaults I approved: a repeated event id returns 200 `duplicate` (not an error), and payment only marks the order PAID while the restaurant still accepts it. The AI chose to answer events it cannot apply (wrong amount, unknown order) with 200 `ignored` and record them, because a provider retries any non-2xx response forever; that choice is the one most worth questioning in the walkthrough. |
 
 | 00014 | Rate limiting | Wrote Redis-backed rate limiting on `@nestjs/throttler`: a storage class built on one atomic Lua script (check block, count the hit, start a block), a guard that counts per signed-in user or per IP, per-route limits for sign-in, sign-up and the eval hook, exemptions for health and the payment webhook, trusted-proxy support, and the tests. | 10 end-to-end tests of the Lua script on the real Redis (50 simultaneous hits: exactly 20 allowed, each with its own count; window and block expiry; a counter can never lose its expiry), 18 end-to-end tests through the HTTP layer, and unit tests for the fail-open behaviour. Three deliberate breakages were each caught (storage never blocks: 11 tests fail; webhook not exempt: 1; tracker ignores the user: 3). The built server was also run with the real defaults. | Defaults I approved: add rate limiting. The AI chose the numbers (600 a minute globally; login 10, sign-up 30, eval hook 30) and the policies (fail open when Redis is down; the webhook is never limited); both are worth questioning in the walkthrough. A first test run failed because that test's app had no raw-body option, so the webhook guard refused with its "expected a JSON body" error; that was the guard working as designed, and the test setup was fixed. Behind a proxy the limiter needs `TRUST_PROXY_HOPS`, which must be set on the deployment. |
+
+| 00015 | Locations | Wrote the rider location store: one atomic Redis script per ping (GEO set, last-heard set, per-rider hash), the nearest-rider search dispatch will use, the offline sweeper, the endpoint, and the tests. The eval hook now also places riders in Redis. | Unit tests for the request schema, ping rules and sweeper timing. End-to-end tests on the real Redis and PostgreSQL: ordering and expiry of pings, 20 simultaneous first pings counting as "came online" once, simultaneous sweepers never handing the same rider out twice, a 1,200-rider sweep, nearest-rider results against an independent distance formula, the sweeper running on its own timer. Two deliberate breakages were caught (re-check removed: 1 test fails; out-of-order check removed: 2 fail). The built server was run by hand and Redis inspected. | Defaults I approved: start Day 3 with the location store. The AI chose to deviate from the plan in three places, all worth questioning: the sweeper is a plain timer rather than a queue job (the work is already safe to run on every instance); pings are limited to 120 a minute rather than 1 a second, so a fast simulator is not refused; and several spellings of latitude/longitude are accepted because the brief does not show the body. The sweeper has a race with a ping that arrives just after a rider is removed from Redis, which would leave a live rider marked OFFLINE; the offline step re-checks Redis afterwards to fix it. A deterministic test proves it, while the randomized interleaving test alone did not catch the breakage. Tests also exposed shared-state problems (a suite with a 1-second sweeper marking other suites' riders offline), so the e2e files now run one at a time. |
 
 ### Where AI was not used
 

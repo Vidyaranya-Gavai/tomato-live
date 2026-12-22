@@ -7,6 +7,7 @@ import { AppModule } from '../src/app.module.js';
 import { setupApp } from '../src/app.setup.js';
 import { TokenService } from '../src/auth/token.service.js';
 import { PrismaService } from '../src/db/prisma.service.js';
+import { LocationStore } from '../src/location/location.store.js';
 import { OrderStatus } from '../src/generated/prisma/enums.js';
 import { TRANSITION_RULES } from '../src/orders/order-state-machine.js';
 
@@ -98,6 +99,7 @@ describe('order lifecycle (e2e)', () => {
     await prisma.restaurant.deleteMany({ where: { id: { in: restaurantIds } } });
     await prisma.rider.deleteMany({ where: { id: { in: allUsers } } });
     await prisma.user.deleteMany({ where: { id: { in: allUsers } } });
+    await app.get(LocationStore).remove(riders.map((r) => r.id));
     await app.close();
   });
 

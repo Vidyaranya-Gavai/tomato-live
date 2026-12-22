@@ -16,6 +16,7 @@ vi.hoisted(() => {
 import { AppModule } from '../src/app.module.js';
 import { setupApp } from '../src/app.setup.js';
 import { PrismaService } from '../src/db/prisma.service.js';
+import { LocationStore } from '../src/location/location.store.js';
 import { LIMITS } from '../src/rate-limit/rate-limit.decorators.js';
 import { RedisService } from '../src/redis/redis.service.js';
 import { signWebhook } from '../src/payments/webhook-signature.js';
@@ -31,14 +32,19 @@ describe('rate limiting (e2e)', () => {
   let redis: RedisService;
   let http: ReturnType<typeof request>;
 
-  const created = { userIds: [] as string[], restaurantIds: [] as string[] };
+  const created = { userIds: [] as string[], restaurantIds: [] as string[], riderIds: [] as string[] };
   const fakeIp = () => `10.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250) + 1}`;
 
-  const actors = async (counts: { customers?: number; restaurants?: number }) => {
+  const actors = async (counts: { customers?: number; restaurants?: number; riders?: number }) => {
     const res = await http.post('/api/eval/actors').set('X-Forwarded-For', fakeIp()).send({ ...counts, near: { lat: 18.5, lng: 73.8 } }).expect(201);
     created.userIds.push(...res.body.customers.map((c: { id: string }) => c.id));
+    created.riderIds.push(...res.body.riders.map((r: { id: string }) => r.id));
     created.restaurantIds.push(...res.body.restaurants.map((r: { id: string }) => r.id));
-    return res.body as { customers: { id: string; token: string }[]; restaurants: { id: string; token: string }[] };
+    return res.body as {
+      customers: { id: string; token: string }[];
+      restaurants: { id: string; token: string }[];
+      riders: { id: string; token: string }[];
+    };
   };
 
   const me = (token: string, ip = '203.0.113.9') =>
@@ -62,8 +68,10 @@ describe('rate limiting (e2e)', () => {
 
   afterAll(async () => {
     const owners = await prisma.restaurant.findMany({ where: { id: { in: created.restaurantIds } }, select: { ownerUserId: true } });
-    const users = [...created.userIds, ...owners.map((o) => o.ownerUserId)];
+    const users = [...created.userIds, ...created.riderIds, ...owners.map((o) => o.ownerUserId)];
+    await app.get(LocationStore).remove(created.riderIds);
     await prisma.restaurant.deleteMany({ where: { id: { in: created.restaurantIds } } });
+    await prisma.rider.deleteMany({ where: { id: { in: users } } });
     await prisma.user.deleteMany({ where: { id: { in: users } } });
     await prisma.user.deleteMany({ where: { email: { startsWith: 'e2e-ratelimit-' } } });
     await deleteCounters();
@@ -202,6 +210,43 @@ describe('rate limiting (e2e)', () => {
       for (let i = 0; i < LIMITS.evalActors; i++) await empty().expect(201);
       await empty().expect(429);
       await http.post('/api/eval/actors').set('X-Forwarded-For', fakeIp()).send({}).expect(201);
+    });
+  });
+
+  describe('location pings (per rider, their own budget)', () => {
+    const ping = (rider: { id: string; token: string }) =>
+      http
+        .post(`/api/riders/${rider.id}/location`)
+        .set('Authorization', `Bearer ${rider.token}`)
+        .set('X-Forwarded-For', '203.0.113.9')
+        .send({ lat: 18.5, lng: 73.8 });
+
+    it(`allows ${LIMITS.riderLocation} pings a minute, then answers 429`, async () => {
+      const { riders } = await actors({ riders: 1 });
+      const rider = riders[0]!;
+
+      for (let i = 0; i < LIMITS.riderLocation; i++) {
+        const res = await ping(rider);
+        if (res.status !== 204) throw new Error(`ping ${i + 1} got ${res.status}`);
+      }
+      const blocked = await ping(rider).expect(429);
+      expect(blocked.body.error).toMatchObject({ code: 'RATE_LIMITED', details: { limit: LIMITS.riderLocation } });
+    });
+
+    it('does not spend the rider’s global request budget', async () => {
+      const { riders } = await actors({ riders: 1 });
+      const rider = riders[0]!;
+      for (let i = 0; i < GLOBAL_LIMIT * 2; i++) await ping(rider).expect(204); // more than the global 8
+
+      const res = await me(rider.token).expect(200);
+      expect(res.headers['x-ratelimit-remaining']).toBe(String(GLOBAL_LIMIT - 1));
+    });
+
+    it('counts each rider separately', async () => {
+      const { riders } = await actors({ riders: 2 });
+      for (let i = 0; i <= LIMITS.riderLocation; i++) await ping(riders[0]!);
+      await ping(riders[0]!).expect(429);
+      await ping(riders[1]!).expect(204);
     });
   });
 

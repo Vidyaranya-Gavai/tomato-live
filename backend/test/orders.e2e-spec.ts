@@ -6,6 +6,7 @@ import type { App } from 'supertest/types.js';
 import { AppModule } from '../src/app.module.js';
 import { setupApp } from '../src/app.setup.js';
 import { PrismaService } from '../src/db/prisma.service.js';
+import { LocationStore } from '../src/location/location.store.js';
 
 // Runs against the real Postgres and Redis in .env, which must have
 // EVAL_ENDPOINTS_ENABLED=true. Everything it creates is removed afterwards.
@@ -60,6 +61,7 @@ describe('POST /api/orders (e2e)', () => {
     await prisma.restaurant.deleteMany({ where: { id: { in: restaurants.map((r) => r.id) } } });
     await prisma.rider.deleteMany({ where: { id: { in: allUsers } } });
     await prisma.user.deleteMany({ where: { id: { in: allUsers } } });
+    await app.get(LocationStore).remove(riders.map((r) => r.id));
     await app.close();
   });
 

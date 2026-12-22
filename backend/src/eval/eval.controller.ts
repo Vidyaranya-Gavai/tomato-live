@@ -21,7 +21,7 @@ export class EvalController {
     summary: 'Test hook: create riders, restaurants and customers with ready-made tokens',
     description:
       'Only available when EVAL_ENDPOINTS_ENABLED=true; otherwise it answers 404. ' +
-      'Actors are placed within 2 km of `near`. Riders start ONLINE with the given capacity. ' +
+      'Actors are placed within 2 km of `near`. Riders start ONLINE at their position with the given capacity. ' +
       'A restaurant `id` is the restaurant itself (use it as `restaurant_id` on an order); its token belongs to its owner. ' +
       'These accounts have no password: sign in with the returned token as `Authorization: Bearer <token>`.',
   })
