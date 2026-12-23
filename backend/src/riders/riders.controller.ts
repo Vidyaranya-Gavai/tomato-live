@@ -120,9 +120,9 @@ export class RidersController {
     summary: 'Accept an offer',
     description:
       'Takes the order. The window is 30 seconds from the offer, checked against the database clock when the request is ' +
-      'handled: an answer after it is refused with 409 `OFFER_EXPIRED`, even if the timeout has not run yet, and the order ' +
-      'goes to the next rider. Accepting an offer you already accepted returns the same order again, so it is safe to ' +
-      'retry after a lost response. 409 `OFFER_NOT_PENDING` if the offer was rejected, expired earlier or its order was cancelled.',
+      'handled: an answer after it is refused with 409 `OFFER_EXPIRED`, whether or not the timeout job has run yet, and the ' +
+      'order goes to the next rider. Accepting an offer you already accepted returns the same order again, so it is safe to ' +
+      'retry after a lost response. 409 `OFFER_NOT_PENDING` if the offer was rejected or its order was cancelled.',
   })
   @ApiOkResponse({ description: 'The order, now carrying `rider_id`' })
   @ApiErrorResponses(401, 403, 404, 409, 429)

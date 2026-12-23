@@ -23,9 +23,20 @@ interface LockedOffer {
   order_id: string;
   rider_id: string;
   status: OfferStatus;
-  // Whether the deadline has passed, by the database's clock at the moment it was read.
+  // Whether the deadline has passed, by the database's clock at the moment it was read, and
+  // if not, how long is left.
   lapsed: boolean;
+  ms_left: number;
 }
+
+// What the timeout job found when it looked at an offer.
+export type ExpireOutcome =
+  | { outcome: 'expired' }
+  // The deadline is still ahead by the database's clock (the process that scheduled the job has a
+  // clock a little ahead of it): the job should look again when it really is due.
+  | { outcome: 'not_due'; dueInMs: number }
+  // Nothing to do: the offer was accepted, rejected, cancelled or expired already, or is gone.
+  | { outcome: 'settled' };
 
 type AcceptOutcome = { kind: 'accepted'; order: OrderJson } | { kind: 'lapsed'; orderId: string };
 type RejectOutcome = { kind: 'rejected' | 'already_rejected' } | { kind: 'lapsed'; orderId: string };
@@ -92,7 +103,9 @@ export class OffersService {
   //   already accepted  the same answer again, changing nothing (a retry after a lost response)
   //   past its deadline the offer is expired right here, the slot given back, and the order
   //                     queued for a new rider; the rider is told 409 OFFER_EXPIRED
-  //   anything else     409 OFFER_NOT_PENDING (rejected, expired earlier, or the order was cancelled)
+  //   expired earlier   409 OFFER_EXPIRED as well: the rider gets the same answer whether or not the
+  //                     timeout job had already run
+  //   anything else     409 OFFER_NOT_PENDING (rejected, or the order was cancelled)
   async accept(riderId: string, offerId: string): Promise<OrderJson> {
     const orderId = await this.orderOf(riderId, offerId);
 
@@ -175,6 +188,31 @@ export class OffersService {
     if (outcome.kind === 'rejected') await this.requeue(orderId);
   }
 
+  // What the timeout job does when an offer's deadline comes round: if the rider has not answered,
+  // the offer is expired, their reserved slot given back, and the order queued for the next rider.
+  // If the rider did answer (or the order was cancelled) in the meantime, nothing happens.
+  //
+  // It takes the same locks, in the same order, as accept, reject and cancel, so whichever of them
+  // gets there first decides, and the others see its result. The deadline is judged by the
+  // database's clock, as in accept: this can be called early or late and still do the right thing.
+  async expire(offerId: string): Promise<ExpireOutcome> {
+    const known = await this.prisma.offer.findUnique({ where: { id: offerId }, select: { orderId: true } });
+    if (!known) return { outcome: 'settled' };
+
+    const result = await this.prisma.$transaction(async (tx): Promise<ExpireOutcome> => {
+      await this.lockOrder(tx, known.orderId);
+      const offer = await this.lockOffer(tx, offerId);
+      if (!offer || offer.status !== 'PENDING') return { outcome: 'settled' };
+      if (!offer.lapsed) return { outcome: 'not_due', dueInMs: offer.ms_left };
+
+      await this.close(tx, offer, 'EXPIRED', 'OFFER_EXPIRED');
+      return { outcome: 'expired' };
+    }, TX_OPTIONS);
+
+    if (result.outcome === 'expired') await this.requeue(known.orderId);
+    return result;
+  }
+
   // Which order an offer is for, provided it is this rider's. Someone else's offer, or one that
   // does not exist, is the same "not found" so ids cannot be probed. (The order has to be known
   // before locking, because the order is locked first.)
@@ -190,7 +228,9 @@ export class OffersService {
 
   private async lockOffer(tx: Prisma.TransactionClient, offerId: string): Promise<LockedOffer | undefined> {
     const [offer] = await tx.$queryRaw<LockedOffer[]>`
-      SELECT id, order_id, rider_id, status::text AS status, expires_at <= clock_timestamp() AS lapsed
+      SELECT id, order_id, rider_id, status::text AS status,
+             expires_at <= clock_timestamp() AS lapsed,
+             GREATEST(0, EXTRACT(EPOCH FROM (expires_at - clock_timestamp())) * 1000)::float8 AS ms_left
       FROM offers WHERE id = ${offerId}::uuid FOR UPDATE`;
     return offer;
   }
@@ -216,6 +256,10 @@ export class OffersService {
   }
 
   private notPending(offer: LockedOffer): AppException {
+    // An offer the timeout has already closed is answered exactly like one that has only just run out.
+    if (offer.status === 'EXPIRED') {
+      return new AppException('OFFER_EXPIRED', 'This offer ran out before it was answered', { offer_id: offer.id });
+    }
     return new AppException('OFFER_NOT_PENDING', `This offer is ${offer.status.toLowerCase()}, so it can no longer be answered`, {
       offer_id: offer.id,
       status: offer.status,

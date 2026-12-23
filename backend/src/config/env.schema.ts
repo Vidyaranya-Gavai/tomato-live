@@ -69,6 +69,9 @@ export const envSchema = z
     PRESENCE_SWEEP_INTERVAL_SECONDS: positiveInt.default(10),
     // How long dispatch waits before looking again for an order that found no free rider.
     DISPATCH_RETRY_SECONDS: positiveInt.default(5),
+    // How often the recovery sweep looks for offers nobody closed and READY orders nobody is
+    // looking after (a lost queue job), and drops idempotency keys past their retention.
+    RECOVERY_SWEEP_INTERVAL_SECONDS: positiveInt.default(15),
 
     // Prefix for every queue key in Redis. Several deployments (or a test run and a dev
     // server) can share one Redis without consuming each other's jobs by using different ones.

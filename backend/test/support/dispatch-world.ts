@@ -214,6 +214,7 @@ export class DispatchWorld {
     await step(() => this.prisma.order.deleteMany({ where: { id: { in: this.orderIds } } }));
     await step(() => this.prisma.rider.deleteMany({ where: { id: { in: this.riderIds } } }));
     await step(() => this.prisma.restaurant.deleteMany({ where: { id: { in: this.restaurantIds } } }));
+    await step(() => this.prisma.idempotencyKey.deleteMany({ where: { customerId: { in: this.userIds } } }));
     await step(() => this.prisma.user.deleteMany({ where: { id: { in: this.userIds } } }));
     await step(() => this.app.close());
 

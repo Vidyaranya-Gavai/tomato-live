@@ -33,5 +33,15 @@ export interface OfferTimeoutJobData {
 // up a few milliseconds early and find the offer not yet expired.
 export const OFFER_TIMEOUT_SLACK_MS = 250;
 
+// How long past its deadline a pending offer may sit before the recovery sweep expires it. The
+// timeout job normally does it within a fraction of a second; this is the margin it is given first.
+export const STALE_OFFER_GRACE_SECONDS = 5;
+
+// How long an Idempotency-Key is remembered. A retry after this creates a new order.
+export const IDEMPOTENCY_KEY_TTL_HOURS = 24;
+
+// Rows handled per query in one sweep, so a backlog is worked through in slices.
+export const RECOVERY_BATCH_SIZE = 500;
+
 // Transaction limits, same as the order lifecycle: wait for a pooled connection, then for the work.
 export const TX_OPTIONS = { maxWait: 10_000, timeout: 15_000 };

@@ -32,11 +32,11 @@ Status is updated in the same commit as the work it describes.
 | M1 | Auth and roles (customer, restaurant, rider, admin), JWT, input validation, one error format | Done | Login throttling still to do |
 | M2 | Order state machine, idempotent order creation | Done | Every transition rule is in one table. A move to READY queues dispatch (M4) |
 | M3 | Rider locations in Redis GEO, offline after 60 s of silence | Done | Pings, nearest-rider search and the offline sweeper |
-| M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | In progress | Done: queue worker, nearest-rider search, offer with a held slot, accept (checked against the database clock), reject, offers list. To do: the 30 s timeout job's handler, and a recovery sweep for lost jobs (see Dispatch) |
+| M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Done | Queue worker, nearest-rider search, offer with a held slot, accept and reject (checked against the database clock), the 30 s timeout job, and a recovery sweep for lost jobs (see Dispatch) |
 | M5 | Live tracking over SSE with an updating ETA | Planned | |
 | M6 | Signed payment webhook, idempotent, order accepted only after payment | Done | Payment marks the order PAID; the restaurant then accepts it |
 | M7 | AI support: `POST /api/support/ask`, delay classification | Planned | LLM provider not chosen yet |
-| G1 | Integration tests for dispatch races | In progress | Parallel accepts, accept vs cancel, accept vs reject, capacity races are done. Accept vs timeout comes with the timeout handler |
+| G1 | Integration tests for dispatch races | Done | Parallel accepts, accept vs cancel, accept vs reject, accept vs timeout (including a deadline that passes while both wait for the lock), duplicate timeouts, capacity races. The brief's own 100-rider, 300-order run comes with the simulator (G2) |
 | G2 | Simulator: 200 orders, 100 moving riders | Planned | |
 | Bonus | Batching two orders, surge-aware assignment, rate limiting | In progress | Rate limiting is done; batching and surge-aware assignment are planned |
 
@@ -119,6 +119,7 @@ the template; `.env` itself is never committed.
 | `RIDER_OFFLINE_AFTER_SECONDS` | no | `60` | Silence after which a rider is treated as offline |
 | `PRESENCE_SWEEP_INTERVAL_SECONDS` | no | `10` | How often silent riders are marked offline |
 | `DISPATCH_RETRY_SECONDS` | no | `5` | How long dispatch waits before looking again for an order that found no free rider |
+| `RECOVERY_SWEEP_INTERVAL_SECONDS` | no | `15` | How often the recovery sweep runs (stale offers, READY orders with no dispatch job, old idempotency keys) |
 | `QUEUE_PREFIX` | no | `tomato` | Prefix of every queue key in Redis. Use a different one per deployment that shares a Redis (the tests use `tomato-e2e...`) |
 
 `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` and `DB_NAME` appear in `.env.example` for
@@ -248,7 +249,11 @@ A worker (BullMQ on Redis) takes the job and offers the order to a rider.
    their last slot to another order, the transaction rolls back and the next candidate is tried.
 3. **Nobody free.** The job puts itself back to retry after `DISPATCH_RETRY_SECONDS`, and the order's timeline notes
    `NO_RIDER_AVAILABLE` once, not on every retry.
-4. **The 30 s timeout.** Each offer queues a delayed job due at its deadline.
+4. **The 30 s timeout.** Each offer queues a delayed job due at its deadline. When it runs, it expires the offer if the rider has not
+   answered, gives the reserved slot back, records `OFFER_EXPIRED` on the order's timeline and queues dispatch again, and that
+   rider is never offered the order again. If the rider did answer, or the order was cancelled, the job finds the offer already closed
+   and does nothing. If it wakes a moment before the database says the deadline is up (the scheduling process's clock is a little ahead),
+   it puts itself back until it is.
 
 **Why an order can never get two riders.** Three independent layers, each enough on its own: the row lock on the order, a partial unique
 index allowing one live (pending or accepted) offer per order, and a compare-and-set on the order's rider. **Why a rider can never be
@@ -271,20 +276,40 @@ order, as dispatch and cancellation (order row, offer, rider), so an answer cann
 | accept, in time | The offer becomes ACCEPTED, the reserved slot becomes a load (`reserved - 1`, `active_load + 1`, so the rider's total never changes) and the order gets its `rider_id`. `200` with the order |
 | accept again (a retry) | `200` with the same order; nothing changes a second time |
 | accept after the 30 s window | `409 OFFER_EXPIRED`. The offer is expired on the spot, the slot freed, and the order queued for the next rider, who is never this one |
-| accept an offer that was rejected, expired or cancelled | `409 OFFER_NOT_PENDING`, with the offer's status in `details` |
+| accept an offer the timeout job already expired | `409 OFFER_EXPIRED`, the same answer as above, whether or not the job had run when the rider asked |
+| accept an offer that was rejected or cancelled | `409 OFFER_NOT_PENDING`, with the offer's status in `details` |
 | reject | `204`. The slot is freed and the order goes to the next rider at once, instead of after 30 s. Repeating it is also `204` |
 | someone else's offer, or an unknown id | `404` (a rider's own id in the path is required, another's is `403`) |
 
 **What happens when a rider accepts after the timeout.** The deadline is checked by the database's clock (`clock_timestamp()`) inside the
 lock, when the request is handled. So a late accept is refused even if the timeout job has not run yet, and no process's clock can
-disagree about it. There is no grace period.
+disagree about it. There is no grace period. The rider is told `409 OFFER_EXPIRED` either way, and the order is already on its way
+to the next rider.
 
-**Accept racing a cancel or a reject.** They lock the order first, so one goes first and the other then sees the result: an accept
-before a cancel is undone by the cancel (the rider's load is given back), a cancel before an accept refuses it with
-`OFFER_NOT_PENDING`. Exactly one of an accept and a reject sent together wins.
+**Accept racing a cancel, a reject or the timeout.** All of them lock the order first, so one goes first and the others then see the
+result. An accept before a cancel is undone by the cancel (the rider's load is given back); a cancel before an accept refuses it with
+`OFFER_NOT_PENDING`. Exactly one of an accept and a reject sent together wins. An accept and the timeout job at the deadline: whichever
+takes the lock first decides, by the database's clock, and the other finds the offer already closed. Even if the deadline passes while
+both are waiting for the lock, the answer is still "too late" and the offer is expired exactly once.
 
-Still to come in this area: the handler for the 30 s timeout job (expire the offer, free the slot, look for the next rider) and a recovery
-sweep for orders whose job was lost.
+### Recovery sweep
+
+Dispatch runs on queue jobs, and a job can be lost: Redis restarted without persistence, a queue write failing right after the database
+commit (the order is READY and committed, the job is not queued, and the request is not failed for it), or a worker dying at the wrong
+moment. Every `RECOVERY_SWEEP_INTERVAL_SECONDS` (default 15) each worker process runs a sweep that finds what the normal path missed and
+repairs it with the same code the normal path uses:
+
+| It finds | It does |
+| --- | --- |
+| A pending offer more than 5 s past its deadline (the timeout job never ran) | Expires it exactly as the timeout job would, and queues dispatch for the order |
+| A READY order with no rider and no live offer, and no dispatch job (waiting, running or scheduled to retry) | Queues dispatch for it |
+| Idempotency keys older than 24 hours | Deletes them (a retry with the same key after that creates a new order) |
+
+The sweep also covers a small gap in the happy path: if a rider rejects within milliseconds, while the job that created the offer is still
+finishing, asking for dispatch again is a no-op (a job with that id still exists), so nothing would be queued. The sweep finds that
+order within one interval. A sweep that fails (Redis or PostgreSQL briefly down) is logged and retried next time. It is a plain timer, like
+the presence sweeper, because every repair is idempotent and decided under the usual row locks, so several instances sweeping at once only
+repeat the same small queries. A sweep that finds something logs a warning, because it means the normal path missed it.
 
 ## Rate limits
 
@@ -341,7 +366,7 @@ backend/
     rate-limit/        Redis-backed rate limiting (storage, guard, per-route limits)
     payments/          payment webhook: HMAC signature check, idempotent payment handling
     orders/            order creation, state machine, lifecycle
-    dispatch/          dispatch queues, the worker, candidate search and the offer transaction
+    dispatch/          dispatch queues, the worker, candidate search, the offer transaction, answering offers, the timeout job and the recovery sweep
     queue/             BullMQ setup; starts workers only when PROCESS_ROLE allows
     eval/              POST /api/eval/actors test hook
     generated/         Prisma client (generated on install, not committed)
@@ -359,7 +384,9 @@ backend/
 - A rider is never offered the same order twice, so with a tiny fleet an order whose nearby riders all let it lapse waits for a new rider rather than re-offering.
 - Riders created by the eval hook are placed in Redis once and go offline after 60 s unless they ping, like any other rider.
 - A payment that arrives for an order already cancelled is recorded as paid (the money did arrive) but does not revive the order. Refunds are not modelled.
-- Idempotency keys are kept indefinitely. A cleanup that drops keys older than 24 hours is planned with the background sweepers.
+- Idempotency keys are kept for 24 hours, then deleted by the recovery sweep. A retry with the same key after that creates a new order. (The brief does not say how long a key must be honoured; 24 hours is a common choice.)
+- Each worker process runs its own recovery sweep, so with several instances the same few queries run several times per interval. This is harmless (every repair is idempotent and locked) but not free; at real scale the sweep would move onto a queue scheduler so only one instance runs it.
+- A rider's offers list hides an offer the moment its deadline passes, but the offer is only marked EXPIRED when the timeout job (or, failing that, the sweep 5 seconds later) runs. In that gap the rider's slot is still held, and an accept is still refused by the deadline check.
 - There is no menu or catalogue, so item prices in an order come from the caller; the server only does the arithmetic.
 - `eslint`/`oxlint` could not run on the development machine (a Windows policy blocks the native
   binary), so linting is not part of the checks so far. Types are checked by `npm run build`.
@@ -402,6 +429,7 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00015 | Locations | Wrote the rider location store: one atomic Redis script per ping (GEO set, last-heard set, per-rider hash), the nearest-rider search dispatch will use, the offline sweeper, the endpoint, and the tests. The eval hook now also places riders in Redis. | Unit tests for the request schema, ping rules and sweeper timing. End-to-end tests on the real Redis and PostgreSQL: ordering and expiry of pings, 20 simultaneous first pings counting as "came online" once, simultaneous sweepers never handing the same rider out twice, a 1,200-rider sweep, nearest-rider results against an independent distance formula, the sweeper running on its own timer. Two deliberate breakages were caught (re-check removed: 1 test fails; out-of-order check removed: 2 fail). The built server was run by hand and Redis inspected. | Defaults I approved: start Day 3 with the location store. The AI chose to deviate from the plan in three places, all worth questioning: the sweeper is a plain timer rather than a queue job (the work is already safe to run on every instance); pings are limited to 120 a minute rather than 1 a second, so a fast simulator is not refused; and several spellings of latitude/longitude are accepted because the brief does not show the body. The sweeper has a race with a ping that arrives just after a rider is removed from Redis, which would leave a live rider marked OFFLINE; the offline step re-checks Redis afterwards to fix it. A deterministic test proves it, while the randomized interleaving test alone did not catch the breakage. Tests also exposed shared-state problems (a suite with a 1-second sweeper marking other suites' riders offline), so the e2e files now run one at a time. |
 | 00016 | Dispatch (part 1) | Wrote a design for dispatch first and I approved it before any code. Then the queue setup (BullMQ, workers only when `PROCESS_ROLE` allows), the dispatch queue and worker, the nearest-rider candidate search in rings of 3, 5 and 8 km, the offer transaction (order lock, insert offer, reserve a slot), the enqueue when an order becomes READY, and the tests. | Unit tests for the worker's retry behaviour and the Redis URL parser. 33 end-to-end tests on the real PostgreSQL, Redis and queue worker, each ending with a SQL check of the dispatch rules: nearest-first, each reason a rider is skipped, ring widening, 12 simultaneous dispatchers for one order giving one offer, 30 orders racing for 5 riders of capacity 2 giving exactly 10 offers, an API-only process queueing but not working jobs, and a queue outage not failing the READY request. The built server was run by hand: READY returned in 14 ms and the offer appeared 137 ms later, to the nearest of four riders. Deliberate breakages were caught: capacity condition removed (2 tests fail), order lock and live-offer check removed (1), workers started on an API-only process (1). | The candidate filter and the offer transaction both check "online" and "never offered this order"; removing only one layer changed nothing, so the first attempt at those two breakages "passed". Removing both layers together failed the tests, which is how I know they are real checks and the duplicate is intended. The 33 tests all passing on the first run was itself a reason for suspicion, which is why the breakages were done. A test-cleanup bug was found by accident: a breakage run left 52 riders and 58 orders in the database, because the worker added an order event after cleanup had deleted events, so deleting the order failed and the rest was skipped. Cleanup now pauses and drains the queues first and runs every step even if one fails; five repeat runs left nothing behind. One of the AI's breakage scripts restored the file from a wrong path, so a deliberately broken service file stayed in place for a few minutes; the missing backup was noticed from the output and the file restored from a verified copy before anything else ran. Decisions from the design that I approved: offers go strictly nearest-first, a rider who lets an order lapse is never re-offered it, and bonus features come later. |
 | 00017 | Dispatch (part 2) | Wrote the rider's offers list, accept and reject, the transactions behind them (order lock, offer lock, rider counters), a migration adding a `REJECTED` offer status, and the tests. Accept turns the reserved slot into a load and sets the order's rider; a late accept is refused by the database clock. | 25 end-to-end tests with the usual SQL check of the dispatch rules after each: response shapes and error codes, 20 identical accepts at once giving one assignment, a late accept with no timeout job having run, a reject moving the order on to the next rider through the real queue, a cancel sent at the same moment as an accept (8 rounds), an accept and a reject sent together (10 rounds, exactly one wins). Five deliberate breakages were each caught: no row locks (3 tests fail), deadline ignored (3), reservation not turned into a load (many), closing an offer not freeing the slot (many), and no check that the offer is the rider's (2). The built server was run with a small simulation over HTTP: 10 riders of capacity 2 and 25 orders gave exactly 20 assigned, 5 waiting, nobody over capacity and no order with two offers; after one delivery a waiting order was offered to that rider within seconds. | While designing accept, the AI noticed that PostgreSQL's `now()` is the time the transaction began, which can be stale after waiting for a lock; so the deadline checks use `clock_timestamp()`, and the offer deadline written in 00016 was changed to match (a latent flaw in the previous commit). The first run of the new tests failed 22 of 25, but the endpoints were fine: one of my tests created a fake accepted offer on an order with no rider, which broke the shared SQL check for every test after it. The test was wrong, not the code. The migration was written by hand because Prisma's own diff might have dropped the hand-written unique index on live offers; afterwards I confirmed the index was still there. Accepting twice returns 200 both times (the approved design), so "exactly one 200" is not what the parallel test asserts; it asserts one assignment and one slot taken. A cancelled order keeps the name of the rider it had, so the SQL check only looks at orders still in play. The reject endpoint was my decision from the design. |
+| 00018 | | Dispatch (part 3) | Wrote the handler for the 30 s timeout job (expire the offer, free the slot, queue the order for the next rider, or look again if it woke up early), the recovery sweep (stale offers, READY orders with no dispatch job, idempotency keys older than 24 hours) with its timer, and the tests. An accept of an offer the timeout had already closed now gets `OFFER_EXPIRED`, like one that has only just run out. | Unit tests for the timeout processor, the sweep timer and the sweep service (with fakes: partial failure, paging past one batch). 15 end-to-end tests with 2 s offers: six of the real timeout job (an offer untouched early, then expired and passed to the next rider; nobody else free, then a rider who turns up; an accepted offer or a cancelled order left alone; a late accept refused while the next rider takes the order; a job that wakes before the deadline putting itself back) and nine race tests (an accept and a timeout both queued behind a held order lock while the deadline passes, in both orders of arrival; the deadline still far off; 20 simultaneous timeouts expiring an offer once; 12 rounds of an accept landing within milliseconds of the deadline). 8 end-to-end tests of the sweep. Nine deliberate breakages were run: timeout without the order lock, deadline ignored, closing an offer whatever its status, no reschedule when woken early, the old error code, no head start for the timeout job, sweep ignoring the READY check, key purge ignoring age, and no re-queue after a timeout. Each was caught by at least one test. The last was caught by the timeout suite but not the recovery suite, because the sweep's own second step re-queues the order, which is the safety net doing its job. That the sweep skips orders that already have a dispatch job is covered only by a unit test, since queueing twice is harmless by design. The built server was run with a 4 s offer window and a 2 s sweep (16 checks): an unanswered offer went to the other rider after 4.3 s, a READY order with no job was found in about a second, and an offer whose timeout job was deleted from Redis was expired by the sweep 5.8 s past its deadline. No double assignment and no server errors. | Defaults I approved: continue with 00018. The AI deviated from its own earlier plan in one place, worth questioning: it planned the sweep as a queue-scheduler job and built it as a plain timer like the presence sweeper, because every repair is idempotent and locked, so several instances sweeping only repeat cheap queries (the README lists the trade-off). The AI also changed behaviour it had shipped in 00017, without asking me first: an accept of an already EXPIRED offer was `OFFER_NOT_PENDING` and is now `OFFER_EXPIRED`, so a rider hears the same thing whether or not the timeout job got there first. Things a reviewer should know: one mutation run left a suite's rows in the shared database; I could not reproduce it, deleted them with a script limited to the test accounts, and raised the e2e hook timeout as a precaution, without proof that was the cause. A mutation run of the key purge also deleted 25 idempotency keys that earlier test runs had left in the shared database. My first real-server check of the sweep passed for the wrong reason (the rider's list hides a lapsed offer before anything has expired it), and I replaced it with a check on the offer's status in the database. |
 
 ### Where AI was not used
 

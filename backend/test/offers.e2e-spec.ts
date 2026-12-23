@@ -275,7 +275,7 @@ describe('answering offers (e2e)', () => {
     });
 
     describe('offers that are not pending', () => {
-      it.each(['EXPIRED', 'REJECTED', 'CANCELLED'] as const)('refuses an offer that is %s', async (status) => {
+      it.each(['REJECTED', 'CANCELLED'] as const)('refuses an offer that is %s', async (status) => {
         const pickup = DispatchWorld.arena();
         const rider = await world.rider(DispatchWorld.north(pickup, 300));
         const orderId = await world.order(pickup);
@@ -286,6 +286,21 @@ describe('answering offers (e2e)', () => {
         const res = await accept(rider, offer.id).expect(409);
 
         expect(res.body.error).toMatchObject({ code: 'OFFER_NOT_PENDING', details: { status } });
+        expect((await orderRow(orderId)).riderId).toBeNull();
+      });
+
+      // Whether the timeout job got there first or the rider did, a late answer is told the same thing.
+      it.each(['accept', 'reject'] as const)('answers a %s of an offer the timeout already closed with OFFER_EXPIRED', async (answer) => {
+        const pickup = DispatchWorld.arena();
+        const rider = await world.rider(DispatchWorld.north(pickup, 300));
+        const orderId = await world.order(pickup);
+        const offer = await world.prisma.offer.create({
+          data: { orderId, riderId: rider.id, status: 'EXPIRED', expiresAt: new Date(Date.now() - 60_000) },
+        });
+
+        const res = await (answer === 'accept' ? accept : reject)(rider, offer.id).expect(409);
+
+        expect(res.body.error).toMatchObject({ code: 'OFFER_EXPIRED', details: { offer_id: offer.id } });
         expect((await orderRow(orderId)).riderId).toBeNull();
       });
 

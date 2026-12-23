@@ -28,6 +28,12 @@ export class DispatchQueue {
     await this.dispatch.add(DISPATCH_JOB, { orderId }, { jobId: dispatchJobId(orderId) });
   }
 
+  // Whether a dispatch job for the order exists in any state (waiting, running, or scheduled to
+  // retry). A finished job is removed, so after it ends this is false again.
+  async hasDispatchJob(orderId: string): Promise<boolean> {
+    return (await this.dispatch.getJob(dispatchJobId(orderId))) !== undefined;
+  }
+
   // Wakes up when an offer's deadline passes, to expire it if the rider has not answered.
   async scheduleOfferTimeout(offerId: string, delayMs: number): Promise<void> {
     await this.timeouts.add(

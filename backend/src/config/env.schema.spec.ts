@@ -31,6 +31,7 @@ describe('envSchema', () => {
       RIDER_OFFLINE_AFTER_SECONDS: 60,
       PRESENCE_SWEEP_INTERVAL_SECONDS: 10,
       DISPATCH_RETRY_SECONDS: 5,
+      RECOVERY_SWEEP_INTERVAL_SECONDS: 15,
       QUEUE_PREFIX: 'tomato',
       RATE_LIMIT_ENABLED: true,
       RATE_LIMIT_PER_MINUTE: 600,
@@ -123,8 +124,11 @@ describe('envSchema', () => {
   });
 
   it('parses the dispatch and queue settings', () => {
-    expect(parse({ DISPATCH_RETRY_SECONDS: '2', QUEUE_PREFIX: 'tomato-e2e_1' }).data).toMatchObject({
+    expect(
+      parse({ DISPATCH_RETRY_SECONDS: '2', RECOVERY_SWEEP_INTERVAL_SECONDS: '3600', QUEUE_PREFIX: 'tomato-e2e_1' }).data,
+    ).toMatchObject({
       DISPATCH_RETRY_SECONDS: 2,
+      RECOVERY_SWEEP_INTERVAL_SECONDS: 3600,
       QUEUE_PREFIX: 'tomato-e2e_1',
     });
   });
@@ -132,6 +136,8 @@ describe('envSchema', () => {
   it.each([
     ['DISPATCH_RETRY_SECONDS', '0'],
     ['DISPATCH_RETRY_SECONDS', 'soon'],
+    ['RECOVERY_SWEEP_INTERVAL_SECONDS', '0'],
+    ['RECOVERY_SWEEP_INTERVAL_SECONDS', 'often'],
     ['QUEUE_PREFIX', ''],
     // A colon would collide with the separator BullMQ uses inside its Redis keys.
     ['QUEUE_PREFIX', 'a:b'],
