@@ -55,6 +55,8 @@ enum OfferStatus {
   ACCEPTED
   EXPIRED
   CANCELLED
+  // The rider declined it. Not EXPIRED (no answer) and not CANCELLED (the order was cancelled).
+  REJECTED
 
   @@map("offer_status")
 }

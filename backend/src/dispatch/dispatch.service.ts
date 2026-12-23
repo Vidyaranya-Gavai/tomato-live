@@ -158,10 +158,12 @@ export class DispatchService {
 
         // The deadline is set by the database clock, which is also the clock accept checks it
         // against, so the two can never disagree about whether an offer has run out.
+        // clock_timestamp(), not now(): now() is the moment the transaction began, which can be
+        // well before this point if the order lock had to be waited for.
         const [offer] = await tx.$queryRaw<{ id: string; expires_at: Date }[]>`
           INSERT INTO offers (order_id, rider_id, status, expires_at)
           VALUES (${orderId}::uuid, ${candidate.riderId}::uuid, 'PENDING',
-                  now() + make_interval(secs => ${this.offerTimeoutSeconds}::double precision))
+                  clock_timestamp() + make_interval(secs => ${this.offerTimeoutSeconds}::double precision))
           ON CONFLICT DO NOTHING
           RETURNING id, expires_at`;
         if (!offer) throw new RollbackOffer('already_offered');

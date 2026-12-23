@@ -39,6 +39,7 @@ export class DispatchWorld {
   private customerId?: string;
   private restaurantId?: string;
   private restaurantOwnerId?: string;
+  private adminId?: string;
 
   private constructor(
     readonly app: INestApplication,
@@ -167,6 +168,18 @@ export class DispatchWorld {
   restaurantToken = async (): Promise<string> =>
     (await this.tokens.issue({ id: this.restaurantOwnerId!, role: 'RESTAURANT' })).accessToken;
 
+  // An admin, created on first use. (Only admins may cancel an order that is already READY.)
+  async adminToken(): Promise<string> {
+    if (!this.adminId) {
+      this.adminId = randomUUID();
+      await this.prisma.user.create({
+        data: { id: this.adminId, role: 'ADMIN', name: 'Dispatch Admin', email: `e2e-dispatch-a-${this.adminId}@test.local`, passwordHash: '!' },
+      });
+      this.userIds.push(this.adminId);
+    }
+    return (await this.tokens.issue({ id: this.adminId, role: 'ADMIN' })).accessToken;
+  }
+
   // Stops the queues and empties them. A worker still running while rows are deleted can add one
   // back (an order event, an offer) and make the deletes fail on a foreign key, which leaves the
   // whole suite's data behind. So: pause, let jobs already running finish, then discard the rest.
@@ -251,6 +264,8 @@ export async function dispatchViolations(
     FROM orders o
     WHERE o.id = ANY(${scope.orderIds}::uuid[])
       AND o.rider_id IS NOT NULL
+      -- A cancelled order keeps the name of the rider it had; only orders still in play must match.
+      AND o.status IN ('READY', 'PICKED_UP')
       AND NOT EXISTS (
         SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.rider_id = o.rider_id AND f.status = 'ACCEPTED'
       )`;

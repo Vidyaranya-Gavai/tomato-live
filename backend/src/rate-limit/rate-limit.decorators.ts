@@ -11,6 +11,9 @@ export const LIMITS = {
   // A rider reports every 5 s (12 a minute). Generous, so a busy or compressed client is never
   // refused, but a runaway loop is. Its own counter: pings never spend the global budget.
   riderLocation: 120,
+  // Riders poll for offers. 10 a second is far more than needed, and its own counter keeps
+  // polling from using up the budget the accept and reject calls share with everything else.
+  riderOffers: 600,
 } as const;
 
 const WINDOW_MS = 60_000;

@@ -32,11 +32,11 @@ Status is updated in the same commit as the work it describes.
 | M1 | Auth and roles (customer, restaurant, rider, admin), JWT, input validation, one error format | Done | Login throttling still to do |
 | M2 | Order state machine, idempotent order creation | Done | Every transition rule is in one table. A move to READY queues dispatch (M4) |
 | M3 | Rider locations in Redis GEO, offline after 60 s of silence | Done | Pings, nearest-rider search and the offline sweeper |
-| M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | In progress | Done: queue worker, nearest-rider search, offer with a held slot, 30 s timeout job queued. To do: accept, offers list, timeout handling, recovery sweep (see Dispatch) |
+| M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | In progress | Done: queue worker, nearest-rider search, offer with a held slot, accept (checked against the database clock), reject, offers list. To do: the 30 s timeout job's handler, and a recovery sweep for lost jobs (see Dispatch) |
 | M5 | Live tracking over SSE with an updating ETA | Planned | |
 | M6 | Signed payment webhook, idempotent, order accepted only after payment | Done | Payment marks the order PAID; the restaurant then accepts it |
 | M7 | AI support: `POST /api/support/ask`, delay classification | Planned | LLM provider not chosen yet |
-| G1 | Integration tests for dispatch races | Planned | |
+| G1 | Integration tests for dispatch races | In progress | Parallel accepts, accept vs cancel, accept vs reject, capacity races are done. Accept vs timeout comes with the timeout handler |
 | G2 | Simulator: 200 orders, 100 moving riders | Planned | |
 | Bonus | Batching two orders, surge-aware assignment, rate limiting | In progress | Rate limiting is done; batching and surge-aware assignment are planned |
 
@@ -45,7 +45,7 @@ Test hooks required by the automated tests:
 | Hook | Status |
 | --- | --- |
 | `POST /api/eval/actors` (behind `EVAL_ENDPOINTS_ENABLED`; riders are placed in Redis, so dispatch can find them) | Done |
-| `GET /api/riders/:id/offers` | Planned |
+| `GET /api/riders/:id/offers` | Done |
 | `POST /api/payments/webhook` (HMAC-SHA256 `X-Signature`) | Done |
 
 Foundations already in place: validated configuration, a single error format with request ids,
@@ -190,8 +190,9 @@ shapes is in Swagger UI at `/docs`.
 | `POST /api/orders/:id/status` | per transition rules | Done |
 | `GET /api/orders/:id/track` (SSE) | order owner, admin | Planned |
 | `POST /api/riders/:id/location` | that rider | Done |
-| `GET /api/riders/:id/offers` | that rider | Planned |
-| `POST /api/riders/:id/offers/:offerId/accept` | that rider | Planned |
+| `GET /api/riders/:id/offers` | that rider | Done |
+| `POST /api/riders/:id/offers/:offerId/accept` | that rider | Done |
+| `POST /api/riders/:id/offers/:offerId/reject` | that rider | Done |
 | `POST /api/payments/webhook` | signed by the payment provider | Done |
 | `POST /api/support/ask` | customer, admin | Planned |
 
@@ -259,8 +260,31 @@ at most one dispatch job per order at a time (the job id is the order id), so as
 `PROCESS_ROLE` decides who works the queues: `all` (the default) serves HTTP and runs the workers, `api` only queues jobs,
 `worker` only works them.
 
-Still to come in this area: accepting an offer, the rider's offers list, handling an expired offer and a recovery sweep for
-orders whose job was lost.
+### Answering an offer
+
+A rider polls `GET /api/riders/:id/offers` (pending offers still inside their window) and answers with
+`POST /api/riders/:id/offers/:offerId/accept` or `.../reject`. Each answer is one transaction that takes the same locks, in the same
+order, as dispatch and cancellation (order row, offer, rider), so an answer cannot interleave badly with any of them.
+
+| Rider's request | Result |
+| --- | --- |
+| accept, in time | The offer becomes ACCEPTED, the reserved slot becomes a load (`reserved - 1`, `active_load + 1`, so the rider's total never changes) and the order gets its `rider_id`. `200` with the order |
+| accept again (a retry) | `200` with the same order; nothing changes a second time |
+| accept after the 30 s window | `409 OFFER_EXPIRED`. The offer is expired on the spot, the slot freed, and the order queued for the next rider, who is never this one |
+| accept an offer that was rejected, expired or cancelled | `409 OFFER_NOT_PENDING`, with the offer's status in `details` |
+| reject | `204`. The slot is freed and the order goes to the next rider at once, instead of after 30 s. Repeating it is also `204` |
+| someone else's offer, or an unknown id | `404` (a rider's own id in the path is required, another's is `403`) |
+
+**What happens when a rider accepts after the timeout.** The deadline is checked by the database's clock (`clock_timestamp()`) inside the
+lock, when the request is handled. So a late accept is refused even if the timeout job has not run yet, and no process's clock can
+disagree about it. There is no grace period.
+
+**Accept racing a cancel or a reject.** They lock the order first, so one goes first and the other then sees the result: an accept
+before a cancel is undone by the cancel (the rider's load is given back), a cancel before an accept refuses it with
+`OFFER_NOT_PENDING`. Exactly one of an accept and a reject sent together wins.
+
+Still to come in this area: the handler for the 30 s timeout job (expire the offer, free the slot, look for the next rider) and a recovery
+sweep for orders whose job was lost.
 
 ## Rate limits
 
@@ -274,6 +298,7 @@ otherwise the client IP (an IPv6 client counts as its whole /64 network).
 | `POST /api/auth/register` | 30 a minute | IP |
 | `POST /api/eval/actors` | 30 a minute | IP |
 | `POST /api/riders/:id/location` | 120 a minute | rider (its own counter, so pings never spend the global budget) |
+| `GET /api/riders/:id/offers` | 600 a minute | rider (its own counter, so polling never starves accept and reject) |
 | `/health`, `/docs`, `POST /api/payments/webhook` | not limited | |
 
 Going over a limit returns **429** in the standard error format with the code `RATE_LIMITED`, `details.retry_after_seconds`, and a
@@ -312,7 +337,7 @@ backend/
     redis/             RedisService (ioredis)
     health/            liveness and readiness
     location/          Redis GEO store for rider positions, nearest-rider search, presence and the offline sweeper
-    riders/            POST /api/riders/:id/location
+    riders/            rider endpoints: location, offers list, accept, reject
     rate-limit/        Redis-backed rate limiting (storage, guard, per-route limits)
     payments/          payment webhook: HMAC signature check, idempotent payment handling
     orders/            order creation, state machine, lifecycle
@@ -376,6 +401,7 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 
 | 00015 | Locations | Wrote the rider location store: one atomic Redis script per ping (GEO set, last-heard set, per-rider hash), the nearest-rider search dispatch will use, the offline sweeper, the endpoint, and the tests. The eval hook now also places riders in Redis. | Unit tests for the request schema, ping rules and sweeper timing. End-to-end tests on the real Redis and PostgreSQL: ordering and expiry of pings, 20 simultaneous first pings counting as "came online" once, simultaneous sweepers never handing the same rider out twice, a 1,200-rider sweep, nearest-rider results against an independent distance formula, the sweeper running on its own timer. Two deliberate breakages were caught (re-check removed: 1 test fails; out-of-order check removed: 2 fail). The built server was run by hand and Redis inspected. | Defaults I approved: start Day 3 with the location store. The AI chose to deviate from the plan in three places, all worth questioning: the sweeper is a plain timer rather than a queue job (the work is already safe to run on every instance); pings are limited to 120 a minute rather than 1 a second, so a fast simulator is not refused; and several spellings of latitude/longitude are accepted because the brief does not show the body. The sweeper has a race with a ping that arrives just after a rider is removed from Redis, which would leave a live rider marked OFFLINE; the offline step re-checks Redis afterwards to fix it. A deterministic test proves it, while the randomized interleaving test alone did not catch the breakage. Tests also exposed shared-state problems (a suite with a 1-second sweeper marking other suites' riders offline), so the e2e files now run one at a time. |
 | 00016 | Dispatch (part 1) | Wrote a design for dispatch first and I approved it before any code. Then the queue setup (BullMQ, workers only when `PROCESS_ROLE` allows), the dispatch queue and worker, the nearest-rider candidate search in rings of 3, 5 and 8 km, the offer transaction (order lock, insert offer, reserve a slot), the enqueue when an order becomes READY, and the tests. | Unit tests for the worker's retry behaviour and the Redis URL parser. 33 end-to-end tests on the real PostgreSQL, Redis and queue worker, each ending with a SQL check of the dispatch rules: nearest-first, each reason a rider is skipped, ring widening, 12 simultaneous dispatchers for one order giving one offer, 30 orders racing for 5 riders of capacity 2 giving exactly 10 offers, an API-only process queueing but not working jobs, and a queue outage not failing the READY request. The built server was run by hand: READY returned in 14 ms and the offer appeared 137 ms later, to the nearest of four riders. Deliberate breakages were caught: capacity condition removed (2 tests fail), order lock and live-offer check removed (1), workers started on an API-only process (1). | The candidate filter and the offer transaction both check "online" and "never offered this order"; removing only one layer changed nothing, so the first attempt at those two breakages "passed". Removing both layers together failed the tests, which is how I know they are real checks and the duplicate is intended. The 33 tests all passing on the first run was itself a reason for suspicion, which is why the breakages were done. A test-cleanup bug was found by accident: a breakage run left 52 riders and 58 orders in the database, because the worker added an order event after cleanup had deleted events, so deleting the order failed and the rest was skipped. Cleanup now pauses and drains the queues first and runs every step even if one fails; five repeat runs left nothing behind. One of the AI's breakage scripts restored the file from a wrong path, so a deliberately broken service file stayed in place for a few minutes; the missing backup was noticed from the output and the file restored from a verified copy before anything else ran. Decisions from the design that I approved: offers go strictly nearest-first, a rider who lets an order lapse is never re-offered it, and bonus features come later. |
+| 00017 | Dispatch (part 2) | Wrote the rider's offers list, accept and reject, the transactions behind them (order lock, offer lock, rider counters), a migration adding a `REJECTED` offer status, and the tests. Accept turns the reserved slot into a load and sets the order's rider; a late accept is refused by the database clock. | 25 end-to-end tests with the usual SQL check of the dispatch rules after each: response shapes and error codes, 20 identical accepts at once giving one assignment, a late accept with no timeout job having run, a reject moving the order on to the next rider through the real queue, a cancel sent at the same moment as an accept (8 rounds), an accept and a reject sent together (10 rounds, exactly one wins). Five deliberate breakages were each caught: no row locks (3 tests fail), deadline ignored (3), reservation not turned into a load (many), closing an offer not freeing the slot (many), and no check that the offer is the rider's (2). The built server was run with a small simulation over HTTP: 10 riders of capacity 2 and 25 orders gave exactly 20 assigned, 5 waiting, nobody over capacity and no order with two offers; after one delivery a waiting order was offered to that rider within seconds. | While designing accept, the AI noticed that PostgreSQL's `now()` is the time the transaction began, which can be stale after waiting for a lock; so the deadline checks use `clock_timestamp()`, and the offer deadline written in 00016 was changed to match (a latent flaw in the previous commit). The first run of the new tests failed 22 of 25, but the endpoints were fine: one of my tests created a fake accepted offer on an order with no rider, which broke the shared SQL check for every test after it. The test was wrong, not the code. The migration was written by hand because Prisma's own diff might have dropped the hand-written unique index on live offers; afterwards I confirmed the index was still there. Accepting twice returns 200 both times (the approved design), so "exactly one 200" is not what the parallel test asserts; it asserts one assignment and one slot taken. A cancelled order keeps the name of the rider it had, so the SQL check only looks at orders still in play. The reject endpoint was my decision from the design. |
 
 ### Where AI was not used
 
