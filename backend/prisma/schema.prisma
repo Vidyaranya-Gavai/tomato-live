@@ -5,9 +5,13 @@
 // riders) live in the migration SQL, not here.
 
 generator client {
-  provider     = "prisma-client"
-  output       = "../src/generated/prisma"
-  moduleFormat = "esm"
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  // Imports inside the generated client end in .js, which is what Node loads after
+  // tsc has compiled it. Left unset, Prisma guesses from the tsconfig next to the
+  // schema and falls back to .ts when there is none (a Docker build, for one).
+  importFileExtension = "js"
 }
 
 datasource db {

@@ -1,0 +1,32 @@
+# Keep the build context small and keep secrets out of the image.
+
+# Rebuilt inside the image
+node_modules
+dist
+*.tsbuildinfo
+# The Prisma client is generated during the build, never copied in
+src/generated
+
+# Secrets: the environment is supplied when the container runs
+.env
+.env.*
+!.env.example
+
+# Not needed to build or run
+.git
+.gitignore
+.gitattributes
+coverage
+test
+scripts
+vitest.config*.ts
+.oxlintrc.json
+.prettierrc
+# Nest CLI agent files, not part of the app
+.agents
+.claude
+AGENTS.md
+README.md
+Dockerfile
+docker-compose*.yml
+.dockerignore

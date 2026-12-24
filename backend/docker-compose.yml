@@ -1,0 +1,48 @@
+# Runs the app in a container next to PostgreSQL and Redis that already run in Docker.
+# Nothing here starts a database: it joins the networks those containers are on.
+#
+#   docker compose up -d --build     build the image and start the app
+#   docker compose logs -f app       follow the logs
+#   docker compose down              stop it
+#
+# Settings come from .env (the same file `npm run start:dev` uses). Only the
+# connection strings are replaced below, because inside a container "localhost" is
+# the container itself.
+name: tomato-live
+
+services:
+  app:
+    build: .
+    image: tomato-live-app
+    # PID 1 forwards SIGTERM and reaps child processes.
+    init: true
+    restart: unless-stopped
+    # Time for the app to finish in-flight work and close the database and Redis.
+    stop_grace_period: 20s
+    env_file: .env
+    environment:
+      PORT: "3000"
+      # Hosts are the network aliases of the postgres and redis containers.
+      # If DB_PASSWORD has characters such as @ : / or #, percent-encode them here.
+      DATABASE_URL: postgresql://${DB_USER:?set DB_USER in .env}:${DB_PASSWORD:?set DB_PASSWORD in .env}@postgres:5432/${DB_NAME:?set DB_NAME in .env}?schema=${DB_SCHEMA:-public}
+      REDIS_URL: redis://redis:6379
+    ports:
+      # Loopback only. A reverse proxy on this machine (nginx) is what faces the internet.
+      - "127.0.0.1:${APP_PORT:-3000}:3000"
+    networks:
+      - database
+      - cache
+
+# The network(s) must already exist, so they are marked external. Postgres and Redis
+# usually share one (the default for both). Set DB_NETWORK / REDIS_NETWORK in .env when
+# they are on different ones; naming the same network twice is fine, it is joined once.
+# Note: Compose prefixes a network with its project name unless the file sets `name:`,
+# so the real name can differ from the one in the other project's file. Check with
+# `docker network ls`.
+networks:
+  database:
+    external: true
+    name: ${DB_NETWORK:-common_docker_network}
+  cache:
+    external: true
+    name: ${REDIS_NETWORK:-common_docker_network}
