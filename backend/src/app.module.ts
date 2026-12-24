@@ -12,6 +12,7 @@ import { QueueModule } from './queue/queue.module.js';
 import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 import { RedisModule } from './redis/redis.module.js';
 import { RidersModule } from './riders/riders.module.js';
+import { TrackingModule } from './tracking/tracking.module.js';
 
 @Module({
   imports: [
@@ -28,6 +29,7 @@ import { RidersModule } from './riders/riders.module.js';
     OrdersModule,
     PaymentsModule,
     RidersModule,
+    TrackingModule,
     HealthModule,
   ],
 })

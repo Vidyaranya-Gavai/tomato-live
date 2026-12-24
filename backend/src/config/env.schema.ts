@@ -73,6 +73,14 @@ export const envSchema = z
     // looking after (a lost queue job), and drops idempotency keys past their retention.
     RECOVERY_SWEEP_INTERVAL_SECONDS: positiveInt.default(15),
 
+    // Live tracking (GET /api/orders/:id/track). How often a quiet stream proves it is alive and reloads
+    // the order, which also makes a missed update right itself and the ETA count down.
+    TRACK_HEARTBEAT_SECONDS: positiveInt.default(15),
+    // Location and ETA updates go out at most this often per stream, however often the rider pings.
+    TRACK_MIN_EMIT_INTERVAL_MS: positiveInt.default(1000),
+    // Open tracking streams one user may hold on one server. Each is a held-open connection.
+    TRACK_MAX_STREAMS_PER_USER: positiveInt.default(10),
+
     // Prefix for every queue key in Redis. Several deployments (or a test run and a dev
     // server) can share one Redis without consuming each other's jobs by using different ones.
     QUEUE_PREFIX: z

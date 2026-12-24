@@ -137,14 +137,18 @@ export class DispatchWorld {
   }
 
   // An order with its pickup at `pickup`, by default already READY and paid for, with no rider.
-  async order(pickup: Point, options: { status?: OrderStatus; riderId?: string } = {}): Promise<string> {
+  async order(
+    pickup: Point,
+    options: { status?: OrderStatus; riderId?: string; paymentStatus?: 'PENDING' | 'PAID'; acceptedAt?: Date } = {},
+  ): Promise<string> {
     const order = await this.prisma.order.create({
       data: {
         customerId: this.customerId!,
         restaurantId: this.restaurantId!,
         riderId: options.riderId ?? null,
         status: options.status ?? 'READY',
-        paymentStatus: 'PAID',
+        paymentStatus: options.paymentStatus ?? 'PAID',
+        acceptedAt: options.acceptedAt,
         items: [{ name: 'Test dish', quantity: 1, price: 100 }],
         total: 100,
         pickupLat: pickup.lat,
@@ -167,6 +171,16 @@ export class DispatchWorld {
 
   restaurantToken = async (): Promise<string> =>
     (await this.tokens.issue({ id: this.restaurantOwnerId!, role: 'RESTAURANT' })).accessToken;
+
+  // Another signed-in user who has nothing to do with this world's orders (a different customer, say).
+  async stranger(role: 'CUSTOMER' | 'RIDER' | 'RESTAURANT' = 'CUSTOMER'): Promise<{ id: string; token: string }> {
+    const id = randomUUID();
+    await this.prisma.user.create({
+      data: { id, role, name: 'Dispatch Stranger', email: `e2e-dispatch-s-${id}@test.local`, passwordHash: '!' },
+    });
+    this.userIds.push(id);
+    return { id, token: (await this.tokens.issue({ id, role })).accessToken };
+  }
 
   // An admin, created on first use. (Only admins may cancel an order that is already READY.)
   async adminToken(): Promise<string> {

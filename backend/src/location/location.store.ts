@@ -10,6 +10,12 @@ export const GEO_KEY = 'riders:geo';
 export const LASTSEEN_KEY = 'riders:lastseen';
 export const riderKey = (riderId: string) => `rider:${riderId}`;
 
+// Every accepted ping is also published here, so a customer following the rider's order hears about it
+// without the ping ever touching PostgreSQL or looking up which order the rider is carrying.
+// Publishing to a channel nobody listens to costs Redis next to nothing.
+export const RIDER_CHANNEL_PREFIX = 'track:rider:';
+export const riderChannel = (riderId: string) => `${RIDER_CHANNEL_PREFIX}${riderId}`;
+
 // A rider's hash is a convenience copy; let it expire if a rider is never heard from again.
 const HASH_TTL_MS = 24 * 60 * 60 * 1000;
 // Stale riders are removed in batches this big, to keep each Redis call short.
@@ -45,7 +51,7 @@ export interface NearbyRider {
 //
 //   KEYS  geo, lastseen, the rider's hash
 //   ARGV  rider id, lng, lat, now ms, recorded-at ms, heading, speed, accuracy (empty = not sent),
-//         offline-after ms, hash ttl ms
+//         offline-after ms, hash ttl ms, pub/sub channel, the message to publish
 //   returns { accepted, came online }
 //
 // A ping older than the one already stored is dropped (a delayed packet must not move the rider
@@ -75,6 +81,10 @@ for i = 1, 3 do
   end
 end
 redis.call('PEXPIRE', KEYS[3], ARGV[10])
+
+-- Tell whoever follows this rider. Inside the script, so it costs no extra round trip and only an
+-- accepted ping is announced (a dropped, older one never moves a customer's map backwards).
+redis.call('PUBLISH', ARGV[11], ARGV[12])
 
 if was_online then return { 1, 0 } end
 return { 1, 1 }
@@ -121,6 +131,16 @@ export class LocationStore {
       ping.accuracy ?? '',
       offlineAfterMs,
       HASH_TTL_MS,
+      riderChannel(riderId),
+      JSON.stringify({
+        lat: ping.lat,
+        lng: ping.lng,
+        heading: ping.heading,
+        speed: ping.speed,
+        accuracy: ping.accuracy,
+        recorded_at: ping.recordedAtMs,
+        ts: nowMs,
+      }),
     )) as [number, number];
     return { accepted: accepted === 1, cameOnline: cameOnline === 1 };
   }

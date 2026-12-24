@@ -32,6 +32,9 @@ describe('envSchema', () => {
       PRESENCE_SWEEP_INTERVAL_SECONDS: 10,
       DISPATCH_RETRY_SECONDS: 5,
       RECOVERY_SWEEP_INTERVAL_SECONDS: 15,
+      TRACK_HEARTBEAT_SECONDS: 15,
+      TRACK_MIN_EMIT_INTERVAL_MS: 1000,
+      TRACK_MAX_STREAMS_PER_USER: 10,
       QUEUE_PREFIX: 'tomato',
       RATE_LIMIT_ENABLED: true,
       RATE_LIMIT_PER_MINUTE: 600,
@@ -142,6 +145,23 @@ describe('envSchema', () => {
     // A colon would collide with the separator BullMQ uses inside its Redis keys.
     ['QUEUE_PREFIX', 'a:b'],
     ['QUEUE_PREFIX', 'with space'],
+  ])('rejects %s=%s', (key, value) => {
+    expect(issuePaths(parse({ [key]: value }))).toContain(key);
+  });
+
+  it('parses the live tracking settings', () => {
+    expect(
+      parse({ TRACK_HEARTBEAT_SECONDS: '1', TRACK_MIN_EMIT_INTERVAL_MS: '100', TRACK_MAX_STREAMS_PER_USER: '3' }).data,
+    ).toMatchObject({ TRACK_HEARTBEAT_SECONDS: 1, TRACK_MIN_EMIT_INTERVAL_MS: 100, TRACK_MAX_STREAMS_PER_USER: 3 });
+  });
+
+  it.each([
+    ['TRACK_HEARTBEAT_SECONDS', '0'],
+    ['TRACK_HEARTBEAT_SECONDS', 'often'],
+    ['TRACK_MIN_EMIT_INTERVAL_MS', '0'],
+    ['TRACK_MIN_EMIT_INTERVAL_MS', '-5'],
+    ['TRACK_MAX_STREAMS_PER_USER', '0'],
+    ['TRACK_MAX_STREAMS_PER_USER', '1.5'],
   ])('rejects %s=%s', (key, value) => {
     expect(issuePaths(parse({ [key]: value }))).toContain(key);
   });

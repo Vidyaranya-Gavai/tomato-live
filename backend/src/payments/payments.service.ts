@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { AppException } from '../common/errors/app.exception.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { paiseToDecimal } from '../orders/pricing.js';
+import { TrackingPublisher } from '../tracking/tracking.publisher.js';
 import { paymentSucceededSchema, type WebhookEvent } from './payments.schemas.js';
 
 // What we did with an event. Stored on the payment_events row and returned to the provider.
@@ -32,7 +33,10 @@ function toPaise(amount: number | string): number | null {
 
 @Injectable()
 export class PaymentsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly tracking: TrackingPublisher,
+  ) {}
 
   // Applies one signed webhook event. Called only after the signature has been verified.
   //
@@ -49,7 +53,7 @@ export class PaymentsService {
   async handleEvent(event: WebhookEvent): Promise<WebhookResult> {
     const succeeded = event.type === 'payment.succeeded' ? this.parseSucceeded(event) : null;
 
-    return this.prisma.$transaction(async (tx) => {
+    const result: WebhookResult = await this.prisma.$transaction(async (tx) => {
       const claim = await tx.paymentEvent.createMany({
         data: [
           {
@@ -74,6 +78,10 @@ export class PaymentsService {
       if (outcome === 'PROCESSED') return { status: 'processed' };
       return { status: 'ignored', reason: outcome as WebhookResult['reason'] };
     }, TX_OPTIONS);
+
+    // A customer watching the order sees "paid" at once. Only for a payment that was applied just now.
+    if (result.status === 'processed' && succeeded) await this.tracking.orderChanged(succeeded.order_id);
+    return result;
   }
 
   private async applyPayment(

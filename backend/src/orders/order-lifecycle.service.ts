@@ -5,6 +5,8 @@ import { PrismaService } from '../db/prisma.service.js';
 import { DispatchQueue } from '../dispatch/dispatch.queue.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { OrderStatus } from '../generated/prisma/enums.js';
+import { estimateEta } from '../tracking/eta.js';
+import { TrackingPublisher } from '../tracking/tracking.publisher.js';
 import { allowedNext, capacitiesOf, findRule } from './order-state-machine.js';
 import { type OrderJson, toOrderJson } from './order.mapper.js';
 import type { ChangeStatusBody } from './orders.schemas.js';
@@ -22,7 +24,7 @@ const TIMESTAMP_FIELD = {
 
 const orderNotFound = () => new AppException('NOT_FOUND', 'Order not found');
 
-const withOwner = { restaurant: { select: { ownerUserId: true } } } as const;
+const withOwner = { restaurant: { select: { ownerUserId: true, avgPrepMin: true } } } as const;
 
 @Injectable()
 export class OrderLifecycleService {
@@ -31,6 +33,7 @@ export class OrderLifecycleService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly dispatchQueue: DispatchQueue,
+    private readonly tracking: TrackingPublisher,
   ) {}
 
   // An order is visible to its customer, its restaurant's owner, its assigned rider
@@ -92,6 +95,22 @@ export class OrderLifecycleService {
       const data: Prisma.OrderUpdateManyMutationInput = { status: to };
       data[TIMESTAMP_FIELD[to as keyof typeof TIMESTAMP_FIELD]] = now;
       if (to === 'CANCELLED' && body.reason) data.cancelReason = body.reason;
+      // The arrival time promised when the restaurant takes the order. It stays on the order as it was then,
+      // so "is this late?" can later be answered by comparing it with what happened. (The live estimate that
+      // keeps moving is on the tracking stream.)
+      if (to === 'ACCEPTED') {
+        data.etaSeconds = estimateEta({
+          status: 'ACCEPTED',
+          nowMs: now.getTime(),
+          pickup: { lat: order.pickupLat, lng: order.pickupLng },
+          dropoff: { lat: order.dropoffLat, lng: order.dropoffLng },
+          prepSeconds: order.restaurant.avgPrepMin * 60,
+          acceptedAtMs: now.getTime(),
+          pickedUpAtMs: null,
+          riderAssigned: false,
+          rider: null,
+        }).seconds;
+      }
 
       // The compare-and-set. The extra conditions re-check what we relied on above.
       const moved = await tx.order.updateMany({
@@ -135,6 +154,9 @@ export class OrderLifecycleService {
       const updated = await tx.order.findUniqueOrThrow({ where: { id: orderId } });
       return toOrderJson(updated);
     }, TX_OPTIONS);
+
+    // Customers following the order see the change at once. Like dispatch below, this runs only after the commit.
+    await this.tracking.orderChanged(orderId);
 
     // A READY order needs a rider. This runs after the transaction has committed, so the worker
     // that picks the job up is certain to see the order as READY. The request only queues the

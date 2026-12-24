@@ -6,7 +6,7 @@ import request from 'supertest';
 import { CommonModule } from '../common/common.module.js';
 import { PrismaService } from '../db/prisma.service.js';
 import { Role } from '../generated/prisma/enums.js';
-import { CurrentUser, Public, Roles } from './auth.decorators.js';
+import { AcceptQueryToken, CurrentUser, Public, Roles } from './auth.decorators.js';
 import { AuthModule } from './auth.module.js';
 import type { AuthUser } from './auth.types.js';
 import { TokenService } from './token.service.js';
@@ -24,6 +24,13 @@ class ProbeController {
 
   @Get('any')
   any(@CurrentUser() user: AuthUser) {
+    return user;
+  }
+
+  // Like the live tracking stream: opened by a browser that cannot set headers.
+  @AcceptQueryToken()
+  @Get('stream')
+  stream(@CurrentUser() user: AuthUser) {
     return user;
   }
 
@@ -145,6 +152,47 @@ describe('auth guards', () => {
       const badSub = await jwt.signAsync({ sub: 'not-a-uuid', role: 'CUSTOMER' });
       await get('/probe/any', badRole).expect(401);
       await get('/probe/any', badSub).expect(401);
+    });
+  });
+
+  describe('a token in the query string', () => {
+    it('is accepted on a route marked @AcceptQueryToken(), under either name', async () => {
+      const token = await tokenFor(Role.CUSTOMER);
+      for (const name of ['access_token', 'token']) {
+        const res = await http.get('/probe/stream').query({ [name]: token }).expect(200);
+        expect(res.body).toEqual({ id: USER_ID, role: 'CUSTOMER' });
+      }
+    });
+
+    it('is NOT accepted anywhere else: the opt-in is per route', async () => {
+      const token = await tokenFor(Role.CUSTOMER);
+      await http.get('/probe/any').query({ access_token: token }).expect(401);
+      await http.get('/probe/admin').query({ access_token: await tokenFor(Role.ADMIN) }).expect(401);
+    });
+
+    it('is checked as strictly as a header: a bad one is refused with the same error', async () => {
+      const res = await http.get('/probe/stream').query({ access_token: 'not.a.jwt' }).expect(401);
+      expect(res.body.error).toMatchObject({ code: 'UNAUTHENTICATED', message: 'Invalid token' });
+      const forged = await jwt.signAsync({ sub: USER_ID, role: 'ADMIN' }, { secret: 'attacker-secret-attacker-secret-1' });
+      await http.get('/probe/stream').query({ token: forged }).expect(401);
+    });
+
+    it('loses to the header when both are sent', async () => {
+      const good = await tokenFor(Role.CUSTOMER);
+      await http.get('/probe/stream').set('Authorization', `Bearer ${good}`).query({ access_token: 'not.a.jwt' }).expect(200);
+      await http.get('/probe/stream').set('Authorization', 'Bearer not.a.jwt').query({ access_token: good }).expect(401);
+    });
+
+    it('ignores anything but a plain string: repeated or nested values are not guessed at', async () => {
+      const token = await tokenFor(Role.CUSTOMER);
+      await http.get(`/probe/stream?access_token=${token}&access_token=${token}`).expect(401);
+      await http.get(`/probe/stream?access_token[a]=${token}`).expect(401);
+      await http.get('/probe/stream?access_token=').expect(401);
+    });
+
+    it('still says what is missing when there is no token at all', async () => {
+      const res = await http.get('/probe/stream').expect(401);
+      expect(res.body.error).toMatchObject({ code: 'UNAUTHENTICATED', message: 'Missing bearer token' });
     });
   });
 

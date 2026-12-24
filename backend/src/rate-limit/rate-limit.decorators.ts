@@ -14,6 +14,9 @@ export const LIMITS = {
   // Riders poll for offers. 10 a second is far more than needed, and its own counter keeps
   // polling from using up the budget the accept and reject calls share with everything else.
   riderOffers: 600,
+  // Opening a tracking stream. A person opens one per order they follow; a client that reconnects in a
+  // loop is refused instead of eating the global budget.
+  trackStream: 60,
 } as const;
 
 const WINDOW_MS = 60_000;

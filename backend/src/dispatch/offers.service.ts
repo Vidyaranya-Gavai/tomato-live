@@ -4,6 +4,7 @@ import { PrismaService } from '../db/prisma.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { OfferStatus } from '../generated/prisma/enums.js';
 import { type OrderJson, toOrderJson } from '../orders/order.mapper.js';
+import { TrackingPublisher } from '../tracking/tracking.publisher.js';
 import { TX_OPTIONS } from './dispatch.constants.js';
 import { DispatchQueue } from './dispatch.queue.js';
 
@@ -58,6 +59,7 @@ export class OffersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly queue: DispatchQueue,
+    private readonly tracking: TrackingPublisher,
   ) {}
 
   // The rider's offers that are still open: pending and within their deadline.
@@ -156,6 +158,8 @@ export class OffersService {
       await this.requeue(outcome.orderId);
       throw new AppException('OFFER_EXPIRED', 'This offer ran out before it was accepted', { offer_id: offerId });
     }
+    // The customer sees who is coming. (Also sent when an accept is repeated; one extra reload is harmless.)
+    await this.tracking.orderChanged(orderId);
     return outcome.order;
   }
 

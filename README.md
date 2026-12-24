@@ -33,7 +33,7 @@ Status is updated in the same commit as the work it describes.
 | M2 | Order state machine, idempotent order creation | Done | Every transition rule is in one table. A move to READY queues dispatch (M4) |
 | M3 | Rider locations in Redis GEO, offline after 60 s of silence | Done | Pings, nearest-rider search and the offline sweeper |
 | M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Done | Queue worker, nearest-rider search, offer with a held slot, accept and reject (checked against the database clock), the 30 s timeout job, and a recovery sweep for lost jobs (see Dispatch) |
-| M5 | Live tracking over SSE with an updating ETA | Planned | |
+| M5 | Live tracking over SSE with an updating ETA | Done | `GET /api/orders/:id/track` pushes status, payment, rider and position changes, and an ETA that keeps counting down (see Live tracking) |
 | M6 | Signed payment webhook, idempotent, order accepted only after payment | Done | Payment marks the order PAID; the restaurant then accepts it |
 | M7 | AI support: `POST /api/support/ask`, delay classification | Planned | LLM provider not chosen yet |
 | G1 | Integration tests for dispatch races | Done | Parallel accepts, accept vs cancel, accept vs reject, accept vs timeout (including a deadline that passes while both wait for the lock), duplicate timeouts, capacity races. The brief's own 100-rider, 300-order run comes with the simulator (G2) |
@@ -148,6 +148,9 @@ the template; `.env` itself is never committed.
 | `PRESENCE_SWEEP_INTERVAL_SECONDS` | no | `10` | How often silent riders are marked offline |
 | `DISPATCH_RETRY_SECONDS` | no | `5` | How long dispatch waits before looking again for an order that found no free rider |
 | `RECOVERY_SWEEP_INTERVAL_SECONDS` | no | `15` | How often the recovery sweep runs (stale offers, READY orders with no dispatch job, old idempotency keys) |
+| `TRACK_HEARTBEAT_SECONDS` | no | `15` | How often each tracking stream re-reads the order and the rider's position, so the ETA counts down and a missed announcement heals itself. Also the longest silence on a stream (a keepalive comment is sent if nothing else was) |
+| `TRACK_MIN_EMIT_INTERVAL_MS` | no | `1000` | Position and ETA messages on one stream are at most this far apart |
+| `TRACK_MAX_STREAMS_PER_USER` | no | `10` | Tracking streams one user may hold open on one server at once |
 | `QUEUE_PREFIX` | no | `tomato` | Prefix of every queue key in Redis. Use a different one per deployment that shares a Redis (the tests use `tomato-e2e...`) |
 
 `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` and `DB_NAME` appear in `.env.example` for
@@ -217,7 +220,7 @@ shapes is in Swagger UI at `/docs`.
 | `POST /api/orders` (needs `Idempotency-Key`) | customer | Done |
 | `GET /api/orders/:id` | owner, restaurant, assigned rider, admin | Done |
 | `POST /api/orders/:id/status` | per transition rules | Done |
-| `GET /api/orders/:id/track` (SSE) | order owner, admin | Planned |
+| `GET /api/orders/:id/track` (SSE) | owner, restaurant, assigned rider, admin (the same people as `GET /api/orders/:id`) | Done |
 | `POST /api/riders/:id/location` | that rider | Done |
 | `GET /api/riders/:id/offers` | that rider | Done |
 | `POST /api/riders/:id/offers/:offerId/accept` | that rider | Done |
@@ -339,6 +342,79 @@ order within one interval. A sweep that fails (Redis or PostgreSQL briefly down)
 the presence sweeper, because every repair is idempotent and decided under the usual row locks, so several instances sweeping at once only
 repeat the same small queries. A sweep that finds something logs a warning, because it means the normal path missed it.
 
+## Live tracking
+
+`GET /api/orders/:id/track` keeps one HTTP connection open and pushes a message whenever something the customer can see changes. It is
+Server-Sent Events, not a WebSocket: the data only flows one way, it needs no extra library on the client (a browser's `EventSource`
+reconnects by itself), and it passes through any proxy that does not buffer.
+
+```bash
+curl -N http://localhost:3000/api/orders/<order_id>/track -H "Authorization: Bearer <token>"
+```
+
+Visibility is the same as `GET /api/orders/:id`: the customer, the restaurant's owner, the assigned rider and an admin. Anyone else, and an
+unknown or malformed id, gets 404. A browser `EventSource` cannot set headers, so this route (and only this one) also accepts the token as
+`?access_token=<jwt>` (or `?token=`). A token in a URL can end up in logs and browser history; use the header when the client allows it.
+
+**What a message looks like.** Every message carries the whole state, never a delta, so a client that joins late or misses one is correct
+again with the next. There is nothing to replay: after a dropped connection, reconnect and the first message is a fresh `snapshot`. The
+server tells a client to wait 3 s before reconnecting (`retry: 3000`).
+
+```json
+{
+  "order_id": "…", "status": "PICKED_UP", "payment_status": "PAID", "rider_id": "…",
+  "rider_location": { "lat": 18.521, "lng": 73.857, "heading": 90, "speed": 5.5, "updated_at": "…", "stale": false },
+  "eta_seconds": 412, "eta_at": "2026-12-25T10:07:00.000Z", "phase": "out_for_delivery",
+  "pickup": { "lat": 18.5204, "lng": 73.8567 }, "dropoff": { "lat": 18.53, "lng": 73.87 }, "updated_at": "…"
+}
+```
+
+| Event | Sent when |
+| --- | --- |
+| `snapshot` | First message after connecting |
+| `status` | The order status changed |
+| `rider_assigned` | A rider accepted the order |
+| `payment` | The payment status changed |
+| `location` | The rider moved (or became stale) |
+| `eta` | Only the estimate changed, because time passed |
+| `end` | The order is DELIVERED or CANCELLED; the final `status` came just before, and the server then closes the stream |
+| `: keepalive` | A comment line, when nothing else was sent for `TRACK_HEARTBEAT_SECONDS` |
+
+When several things change at once the event is named for the first that applies (status, rider, payment, location, eta); its data is the
+whole state either way. Status, rider and payment messages are never held back. Position and ETA messages come at most once per
+`TRACK_MIN_EMIT_INTERVAL_MS` per stream (the last position of a burst is still sent, a moment later), and are skipped while a slow client
+has not read what it was already sent.
+
+**The ETA.** There is no map data here, so a trip is the straight-line distance times 1.3 (roads wind) at 5.5 m/s (about 20 km/h, traffic and
+stops included). A rider's own reported speed is used for the leg they are on only when it is between 2.8 and 11 m/s; a rider waiting at a
+light reports about zero, which says nothing about the ride. The estimate depends on `phase`:
+
+| Phase (order status) | ETA is |
+| --- | --- |
+| `awaiting_restaurant` (PLACED) | 120 s to answer + the usual cooking time + 180 s to find a rider + 90 s handover + the trip |
+| `preparing` (ACCEPTED) | the cooking time still left + 180 s + 90 s + the trip |
+| `finding_rider` (READY, nobody yet) | 180 s + 90 s + the trip |
+| `rider_to_restaurant` (READY, rider assigned) | the rider's live distance to the restaurant + 90 s + the trip (120 s for the approach when there is no recent position) |
+| `out_for_delivery` (PICKED_UP) | the rider's live distance to the customer |
+| `delivered` / `cancelled` | 0 / `null` |
+
+A position older than `RIDER_OFFLINE_AFTER_SECONDS` is still shown, marked `"stale": true`, but is not used for the estimate. The estimate
+made when the restaurant accepts the order is also stored on the order (`eta_seconds`), as the promise a delay can later be measured
+against. Nothing is written to PostgreSQL as the rider moves.
+
+**How it scales.** A rider's ping is one Redis script; accepted pings are published on a channel for that rider from inside the same script,
+so tracking adds no round trip and no database work. Each API process holds one Redis subscriber connection for all its streams and
+shares a channel between streams that follow the same rider. The services publish a small "something changed" note on a channel for the
+order after they commit a change; the stream reacts by re-reading the order, so what a customer sees always comes from the database, not
+from the note. Because every instance subscribes for itself, a ping handled by one instance reaches a customer connected to another.
+Every `TRACK_HEARTBEAT_SECONDS` a stream also re-reads the order and the rider's position, which makes the ETA count down and repairs a
+note that was missed (Redis Pub/Sub does not store messages). If the subscriber connection drops, every stream is re-read as soon as it
+reconnects. Opening a stream is limited to 60 a minute per user, and a user may hold `TRACK_MAX_STREAMS_PER_USER` open on one server
+(429 `RATE_LIMITED` beyond that). On shutdown the server closes its streams so it can stop; clients reconnect to another instance.
+
+**Behind a reverse proxy.** The response sends `X-Accel-Buffering: no` and `Cache-Control: no-transform`. The proxy still needs a long read
+timeout for this path, and should not log the query string on it (the token can be in it).
+
 ## Rate limits
 
 Counters live in Redis, so limits hold across restarts and across several instances. A caller is the signed-in user,
@@ -352,6 +428,7 @@ otherwise the client IP (an IPv6 client counts as its whole /64 network).
 | `POST /api/eval/actors` | 30 a minute | IP |
 | `POST /api/riders/:id/location` | 120 a minute | rider (its own counter, so pings never spend the global budget) |
 | `GET /api/riders/:id/offers` | 600 a minute | rider (its own counter, so polling never starves accept and reject) |
+| `GET /api/orders/:id/track` | 60 a minute | user (opening a stream only; its messages are not requests. Open streams per user are capped separately) |
 | `/health`, `/docs`, `POST /api/payments/webhook` | not limited | |
 
 Going over a limit returns **429** in the standard error format with the code `RATE_LIMITED`, `details.retry_after_seconds`, and a
@@ -377,6 +454,11 @@ dispatch test ends by checking the rules in SQL: no order has two live offers, e
 equals their pending offers, nobody is over capacity. The race tests (G1) grow with the dispatch work;
 the simulator (G2) comes after.
 
+Live tracking is tested at three levels: the ETA, the message building and the stream with fake clocks and a fake response (unit), a real
+HTTP server with real SSE clients over the real database, Redis and queue (a whole order from payment to delivery through real dispatch, a
+second server instance receiving pings handled by the first, the Redis subscriber dropping, shutdown with streams open), and a heartbeat
+suite with a one-second heartbeat.
+
 ## Project layout
 
 ```
@@ -396,6 +478,7 @@ backend/
     riders/            rider endpoints: location, offers list, accept, reject
     rate-limit/        Redis-backed rate limiting (storage, guard, per-route limits)
     payments/          payment webhook: HMAC signature check, idempotent payment handling
+    tracking/          live tracking: the SSE endpoint, one stream per customer, Redis pub/sub fan-out, the ETA estimate
     orders/            order creation, state machine, lifecycle
     dispatch/          dispatch queues, the worker, candidate search, the offer transaction, answering offers, the timeout job and the recovery sweep
     queue/             BullMQ setup; starts workers only when PROCESS_ROLE allows
@@ -418,7 +501,14 @@ backend/
 - Idempotency keys are kept for 24 hours, then deleted by the recovery sweep. A retry with the same key after that creates a new order. (The brief does not say how long a key must be honoured; 24 hours is a common choice.)
 - Each worker process runs its own recovery sweep, so with several instances the same few queries run several times per interval. This is harmless (every repair is idempotent and locked) but not free; at real scale the sweep would move onto a queue scheduler so only one instance runs it.
 - A rider's offers list hides an offer the moment its deadline passes, but the offer is only marked EXPIRED when the timeout job (or, failing that, the sweep 5 seconds later) runs. In that gap the rider's slot is still held, and an accept is still refused by the deadline check.
+- Live tracking has no replay: a message sent while a client was disconnected is not resent, the reconnect `snapshot` simply shows the state as it is. That is enough for "where is my order now", but not for drawing the route travelled.
+- The ETA is straight-line distance times 1.3, not a routed path, so it is a few minutes either way in a city with rivers, one-way systems or a long detour. It does not learn from past deliveries or know about traffic.
+- The stream limit per user is counted per server process, not across the fleet, so with several instances a user can hold that many on each.
+- Tracking announcements travel over Redis Pub/Sub, which keeps nothing. A note lost while a stream is connected is repaired by the heartbeat (up to `TRACK_HEARTBEAT_SECONDS` later), not instantly.
+- The promised ETA stored on the order is set once, when the restaurant accepts. It is not recomputed if the order is later delayed; the live estimate exists only on the stream.
+- A token in the URL (`?access_token=`) is logged by anything that logs URLs. It is accepted on the tracking route only, and a deployment's proxy should not log its query string.
 - There is no menu or catalogue, so item prices in an order come from the caller; the server only does the arithmetic.
+- The end-to-end suites share one database and Redis, and every suite process starts its test locations from the same place. If a run is killed part-way, the rows it created stay behind (test accounts are named `e2e-dispatch-*@test.local`), and the next run's recovery sweep can offer a leftover READY order to one of its own riders, which then fails that suite's cleanup (not its tests). Deleting those accounts and their orders fixes it.
 - `eslint`/`oxlint` could not run on the development machine (a Windows policy blocks the native
   binary), so linting is not part of the checks so far. Types are checked by `npm run build`.
 - No hosting yet; the live link is added once chosen.
@@ -462,6 +552,7 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00017 | Dispatch (part 2) | Wrote the rider's offers list, accept and reject, the transactions behind them (order lock, offer lock, rider counters), a migration adding a `REJECTED` offer status, and the tests. Accept turns the reserved slot into a load and sets the order's rider; a late accept is refused by the database clock. | 25 end-to-end tests with the usual SQL check of the dispatch rules after each: response shapes and error codes, 20 identical accepts at once giving one assignment, a late accept with no timeout job having run, a reject moving the order on to the next rider through the real queue, a cancel sent at the same moment as an accept (8 rounds), an accept and a reject sent together (10 rounds, exactly one wins). Five deliberate breakages were each caught: no row locks (3 tests fail), deadline ignored (3), reservation not turned into a load (many), closing an offer not freeing the slot (many), and no check that the offer is the rider's (2). The built server was run with a small simulation over HTTP: 10 riders of capacity 2 and 25 orders gave exactly 20 assigned, 5 waiting, nobody over capacity and no order with two offers; after one delivery a waiting order was offered to that rider within seconds. | While designing accept, the AI noticed that PostgreSQL's `now()` is the time the transaction began, which can be stale after waiting for a lock; so the deadline checks use `clock_timestamp()`, and the offer deadline written in 00016 was changed to match (a latent flaw in the previous commit). The first run of the new tests failed 22 of 25, but the endpoints were fine: one of my tests created a fake accepted offer on an order with no rider, which broke the shared SQL check for every test after it. The test was wrong, not the code. The migration was written by hand because Prisma's own diff might have dropped the hand-written unique index on live offers; afterwards I confirmed the index was still there. Accepting twice returns 200 both times (the approved design), so "exactly one 200" is not what the parallel test asserts; it asserts one assignment and one slot taken. A cancelled order keeps the name of the rider it had, so the SQL check only looks at orders still in play. The reject endpoint was my decision from the design. |
 | 00018 | Dispatch (part 3) | Wrote the handler for the 30 s timeout job (expire the offer, free the slot, queue the order for the next rider, or look again if it woke up early), the recovery sweep (stale offers, READY orders with no dispatch job, idempotency keys older than 24 hours) with its timer, and the tests. An accept of an offer the timeout had already closed now gets `OFFER_EXPIRED`, like one that has only just run out. | Unit tests for the timeout processor, the sweep timer and the sweep service (with fakes: partial failure, paging past one batch). 15 end-to-end tests with 2 s offers: six of the real timeout job (an offer untouched early, then expired and passed to the next rider; nobody else free, then a rider who turns up; an accepted offer or a cancelled order left alone; a late accept refused while the next rider takes the order; a job that wakes before the deadline putting itself back) and nine race tests (an accept and a timeout both queued behind a held order lock while the deadline passes, in both orders of arrival; the deadline still far off; 20 simultaneous timeouts expiring an offer once; 12 rounds of an accept landing within milliseconds of the deadline). 8 end-to-end tests of the sweep. Nine deliberate breakages were run: timeout without the order lock, deadline ignored, closing an offer whatever its status, no reschedule when woken early, the old error code, no head start for the timeout job, sweep ignoring the READY check, key purge ignoring age, and no re-queue after a timeout. Each was caught by at least one test. The last was caught by the timeout suite but not the recovery suite, because the sweep's own second step re-queues the order, which is the safety net doing its job. That the sweep skips orders that already have a dispatch job is covered only by a unit test, since queueing twice is harmless by design. The built server was run with a 4 s offer window and a 2 s sweep (16 checks): an unanswered offer went to the other rider after 4.3 s, a READY order with no job was found in about a second, and an offer whose timeout job was deleted from Redis was expired by the sweep 5.8 s past its deadline. No double assignment and no server errors. | Defaults I approved: continue with 00018. The AI deviated from its own earlier plan in one place, worth questioning: it planned the sweep as a queue-scheduler job and built it as a plain timer like the presence sweeper, because every repair is idempotent and locked, so several instances sweeping only repeat cheap queries (the README lists the trade-off). The AI also changed behaviour it had shipped in 00017, without asking me first: an accept of an already EXPIRED offer was `OFFER_NOT_PENDING` and is now `OFFER_EXPIRED`, so a rider hears the same thing whether or not the timeout job got there first. Things a reviewer should know: one mutation run left a suite's rows in the shared database; I could not reproduce it, deleted them with a script limited to the test accounts, and raised the e2e hook timeout as a precaution, without proof that was the cause. A mutation run of the key purge also deleted 25 idempotency keys that earlier test runs had left in the shared database. My first real-server check of the sweep passed for the wrong reason (the rider's list hides a lapsed offer before anything has expired it), and I replaced it with a check on the offer's status in the database. |
 | 00019 | Docker | Wrote the Dockerfile (a build stage that compiles and prunes the dev dependencies, a runtime stage that runs as the non-root `node` user with a liveness health check), the entrypoint that applies migrations before starting the app, the compose file and `.dockerignore`. Moved `prisma` from dev dependencies to dependencies so the container can run migrations, and pinned `importFileExtension = "js"` in the Prisma generator. | Built the image and ran it against the real PostgreSQL and Redis on this machine with a 14-check script: health, readiness, docs, admin sign-in, the error body, a forged webhook refused and a signed one accepted, then an order through payment, dispatch and acceptance to delivery, with the database checked afterwards. Stopped it with SIGTERM: exit code 143 after 0.9 s, not a kill after the grace period. Production mode refused the placeholder JWT secret and started with real ones. Then the same script against a throwaway network with an empty PostgreSQL and Redis, so the migrations ran from scratch and the hand-written constraints were there. Compose accepts one network named for both PostgreSQL and Redis. | The first image built without errors and crashed on start: the build ran `prisma generate` before the tsconfig was copied in, and without a tsconfig Prisma writes `.ts` import paths that Node cannot load. Only running the container showed it; a green build proved nothing. I had described PostgreSQL as being on `common_docker_network`; the AI inspected the containers and found it on `permanantdockerizedservices_common_docker_network` (Compose prefixed the name) with only Redis on the plain one, so the compose file joins both and the names are settings. Moving `prisma` into dependencies edits package.json and the lockfile, which the AI did without asking first (the lockfile change is dependency flags only). The row above had an extra empty table cell that shifted its columns; fixed here. The AI printed my local development credentials into the session once, from a `docker compose config` dump (local values, in no file). My earlier cleanup scripts never deleted payment events, so 7 rows from 22 and 23 Dec are still in the development database. Not checked: the image has only run on x86-64 (an ARM host builds it from the same Dockerfile, untried), and the exit code does not prove the app's shutdown hooks ran. |
+| 00020 | Live tracking (M5) | Wrote live order tracking: `GET /api/orders/:id/track` as Server-Sent Events with the full state in every message. The Redis fan-out (the ping script publishes each accepted ping from inside the same script; the order, payment and offer services publish a "something changed" note after they commit; one shared subscriber connection per process). The per-customer stream (subscribe before reading, throttled position messages with a trailing flush, a heartbeat that re-reads and keeps the ETA counting down, `end` and close on DELIVERED or CANCELLED). The ETA estimate, the promised ETA stored when the restaurant accepts, the opt-in for a token in the query string, a cap on streams per user, and closing streams on shutdown. | 110 new unit tests (429 in all): the ETA, message building, the Redis hub with a fake subscriber, the stream with a fake response and fake timers, the guard. 32 new end-to-end tests on the real database, Redis and queue worker: a whole order from payment through real dispatch to delivery as the customer sees it, the access rules, bursts of pings, a second server instance, the subscriber connection dropping, shutdown with streams open, and a suite with a one-second heartbeat. Seventeen deliberate breakages were each caught by at least one test: no ownership check, stream cap off by one, no announcement after a status change, a payment or an accept, the ping script not publishing, no `end` on a final state (while live, and on connecting), the stale flag ignored, no resync after a reconnect, streams not closed on shutdown, a query-string token accepted on every route, the promised ETA not stored, no throttling, another rider's pings not ignored, subscriptions not released on hang-up, and reading before subscribing. Two of those are caught only by unit tests: the other-rider guard, which survived the end-to-end suite when I tried it (a stream only listens to its own rider's channel, so the guard matters only when the rider changes), and subscribe-before-read, which I ran against the unit tests only, because the real window is microseconds and an end-to-end test is unlikely to catch it. The built server and then the Docker container each ran a 26-check script as a customer would (payment, acceptance, dispatch, ten positions to the restaurant and ten to the door, delivery, `end`, a stranger's 404, the 11th stream's 429): all 26 passed both times. `docker stop` with a stream still open logged `Closing 1 tracking stream(s)` and the client was hung up after 0.27 s, which is the proof, missing in 00019, that the shutdown hooks run. The full suite (19 files, 394 tests) passes. | I asked for the next piece and the AI chose M5. It made these calls without asking, worth questioning in the walkthrough: SSE rather than a WebSocket; the same visibility as `GET /api/orders/:id` (so the restaurant and the rider can follow too, not only the customer); a token in the URL accepted on this route only, which is a logging risk (listed under limitations); a straight-line ETA with constants it picked (1.3 road factor, 5.5 m/s, 120, 180 and 90 s), not measured against anything; the promised ETA stored once, at acceptance. It also added a line each to the order lifecycle, payment and offer services and changed the Lua ping script, so tracking touches code from earlier commits; their suites still pass. Mistakes and corrections: a test fixture in the first ETA test was wrong (an order accepted 15 minutes ago, past its cooking time), a test flaw and not a code bug; two placeholder edit scripts the AI wrote failed their own safety check before changing anything; a speculative connection-refused check in the service was replaced by a proper error mapping. The 28 tracking tests passed on the first run, so I did not trust them until the breakages above made them fail. My check "a ping reaches the customer quickly" measured 0.84 s median, which is the one-second throttle and not Redis latency: status changes arrive in 20 to 50 ms, positions up to a second later by design. The first batch of breakage runs was interrupted, which left one deliberate breakage in a source file (found by comparing every file with a backup, then restored) and killed a test suite part-way, leaving 14 orders and 20 test accounts in the shared database. The next full run then passed all 394 tests but the recovery suite failed in its cleanup, because its sweep offered an orphaned READY order to its own rider. I deleted the e2e accounts' rows with a script limited to them (and my own smoke runs' queue keys from Redis), the recovery suite passed alone, and a second full run passed clean. Not checked: the ETA against real roads or real riders; a reverse proxy in front (`proxy_buffering off` is untried); a browser's `EventSource` (only a Node client was used); more than 12 streams from one user. |
 
 ### Where AI was not used
 
