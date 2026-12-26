@@ -1,0 +1,85 @@
+# Production stack for one server: the app, PostgreSQL, Redis, and Caddy in front for HTTPS.
+# Only Caddy publishes ports (80 and 443). PostgreSQL, Redis and the app are reachable only
+# on the private compose network.
+#
+#   docker compose -f docker-compose.prod.yml up -d --build    build and start everything
+#   docker compose -f docker-compose.prod.yml logs -f app      follow the app's logs
+#   docker compose -f docker-compose.prod.yml ps               status and health
+#
+# Settings come from .env next to this file (template: deploy/production.env.example).
+name: tomato-live
+
+services:
+  app:
+    build: .
+    image: tomato-live-app
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      # Caddy is the one proxy in front of the app.
+      TRUST_PROXY_HOPS: "1"
+      # If DB_PASSWORD has characters such as @ : / or #, percent-encode them here.
+      DATABASE_URL: postgresql://${DB_USER:?set DB_USER in .env}:${DB_PASSWORD:?set DB_PASSWORD in .env}@postgres:5432/${DB_NAME:?set DB_NAME in .env}?schema=${DB_SCHEMA:-public}
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    shm_size: 128mb
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    # BullMQ needs noeviction: an evicted queue key is a lost job. AOF keeps queues and
+    # rider presence across a restart.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates live here; keeping them avoids Let's Encrypt rate limits on redeploys.
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+
+volumes:
+  pgdata:
+  redisdata:
+  caddy_data:
+  caddy_config:

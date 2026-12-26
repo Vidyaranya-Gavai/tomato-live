@@ -105,7 +105,19 @@ docker compose down
 - It reads `.env`, with three values replaced: `PORT`, and `DATABASE_URL` and `REDIS_URL`, because inside a container `localhost` is the container itself. The database URL is built from `DB_USER`, `DB_PASSWORD`, `DB_NAME` and `DB_SCHEMA`; percent-encode any of `@ : / #` in the password.
 - The port is published on `127.0.0.1` only, so the app is not reachable from other machines until a reverse proxy is put in front of it. `APP_PORT` changes the host port.
 - If PostgreSQL and Redis are on different networks, or the network has another name, set `DB_NETWORK` and `REDIS_NETWORK` in `.env`. `docker network ls` shows the real names: Compose prefixes a network with its project name unless the file sets one.
-- On a server set `NODE_ENV=production`, which makes the app refuse placeholder secrets, and `TRUST_PROXY_HOPS=1` behind nginx.
+- On a server set `NODE_ENV=production`, which makes the app refuse placeholder secrets, and `TRUST_PROXY_HOPS=1` behind a reverse proxy. The production stack below sets both.
+
+### Deployment
+
+The live app runs on one AWS EC2 instance (t3.small, Ubuntu 24.04, ap-south-1) with
+`backend/docker-compose.prod.yml`: the app, PostgreSQL 17, Redis 7 and Caddy. Only Caddy is
+reachable from outside, on ports 80 and 443. It gets and renews the Let's Encrypt
+certificate for the domain by itself and passes SSE events through unbuffered. PostgreSQL and Redis have no published
+ports and keep their data in Docker volumes. Redis runs with `noeviction`, because an evicted BullMQ key is a lost job.
+
+- **Access:** the firewall has no SSH port open. Shell access goes through AWS Systems Manager Session Manager, so it is tied to IAM credentials, not to an IP address.
+- **Secrets:** the server's `backend/.env` (template: `backend/deploy/production.env.example`) is created on the server. Its passwords and JWT secret were generated there with `openssl rand`, and it is never in git.
+- **Releases:** push to `main`, then run `bash backend/deploy/deploy.sh`. The server fast-forwards its clone of this repository and rebuilds with `docker compose up -d --build`. The app container applies pending migrations when it starts.
 
 Useful scripts (run inside `backend/`):
 

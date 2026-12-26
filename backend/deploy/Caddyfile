@@ -1,0 +1,15 @@
+# Caddy fetches and renews the Let's Encrypt certificate for {$DOMAIN} by itself,
+# and redirects http:// to https://.
+{$DOMAIN} {
+	# No response compression: it can hold back Server-Sent Events (GET /api/orders/:id/track),
+	# and the JSON responses are small.
+	reverse_proxy app:3000 {
+		# Pass every SSE event through the moment the app writes it.
+		flush_interval -1
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
