@@ -6,7 +6,7 @@ follows the rider live with an ETA.
 
 Built solo for the Round 2 backend build, using NestJS, PostgreSQL and Redis.
 
-- **Live API:** _to be added after deployment_
+- **Live API:** https://tomato-live-v1.duckdns.org (Swagger UI at https://tomato-live-v1.duckdns.org/docs)
 - **API docs (Swagger UI):** `/docs` on the running app. The raw OpenAPI document is at `/docs-json`.
 - **Stack:** Node.js, NestJS 12 (TypeScript, ESM), PostgreSQL 17 with Prisma 7, Redis 7 (ioredis, BullMQ), zod
 
@@ -17,11 +17,12 @@ Built solo for the Round 2 backend build, using NestJS, PostgreSQL and Redis.
 3. [Configuration](#configuration)
 4. [Test logins](#test-logins)
 5. [API overview](#api-overview)
-6. [Rate limits](#rate-limits)
-7. [Testing](#testing)
-8. [Project layout](#project-layout)
-9. [Known limitations](#known-limitations)
-10. [AI usage log](#ai-usage-log)
+6. [AI support](#ai-support)
+7. [Rate limits](#rate-limits)
+8. [Testing](#testing)
+9. [Project layout](#project-layout)
+10. [Known limitations](#known-limitations)
+11. [AI usage log](#ai-usage-log)
 
 ## Feature status
 
@@ -35,7 +36,7 @@ Status is updated in the same commit as the work it describes.
 | M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Done | Queue worker, nearest-rider search, offer with a held slot, accept and reject (checked against the database clock), the 30 s timeout job, and a recovery sweep for lost jobs (see Dispatch) |
 | M5 | Live tracking over SSE with an updating ETA | Done | `GET /api/orders/:id/track` pushes status, payment, rider and position changes, and an ETA that keeps counting down (see Live tracking) |
 | M6 | Signed payment webhook, idempotent, order accepted only after payment | Done | Payment marks the order PAID; the restaurant then accepts it |
-| M7 | AI support: `POST /api/support/ask`, delay classification | Planned | LLM provider not chosen yet |
+| M7 | AI support: `POST /api/support/ask`, delay classification | Done | Claude Sonnet 5.6 answers through read-only tools over the real order data; every answer is checked against the database before it is sent, and a template answer built from the same data stands in when the model is off, slow or wrong. Delay reasons are rule-based and also served to ops at `GET /api/admin/delays` (see AI support) |
 | G1 | Integration tests for dispatch races | Done | Parallel accepts, accept vs cancel, accept vs reject, accept vs timeout (including a deadline that passes while both wait for the lock), duplicate timeouts, capacity races. The brief's own 100-rider, 300-order run comes with the simulator (G2) |
 | G2 | Simulator: 200 orders, 100 moving riders | Planned | |
 | Bonus | Batching two orders, surge-aware assignment, rate limiting | In progress | Rate limiting is done; batching and surge-aware assignment are planned |
@@ -163,6 +164,9 @@ the template; `.env` itself is never committed.
 | `TRACK_HEARTBEAT_SECONDS` | no | `15` | How often each tracking stream re-reads the order and the rider's position, so the ETA counts down and a missed announcement heals itself. Also the longest silence on a stream (a keepalive comment is sent if nothing else was) |
 | `TRACK_MIN_EMIT_INTERVAL_MS` | no | `1000` | Position and ETA messages on one stream are at most this far apart |
 | `TRACK_MAX_STREAMS_PER_USER` | no | `10` | Tracking streams one user may hold open on one server at once |
+| `ANTHROPIC_API_KEY` | no | | Turns on the language model for `POST /api/support/ask`. Without it every answer comes from the template (see AI support) |
+| `SUPPORT_MODEL` | no | `claude-sonnet-5-6` | Claude model the support assistant uses |
+| `SUPPORT_TIMEOUT_MS` | no | `25000` | Longest wait for the model on one question before the template answers instead |
 | `QUEUE_PREFIX` | no | `tomato` | Prefix of every queue key in Redis. Use a different one per deployment that shares a Redis (the tests use `tomato-e2e...`) |
 
 `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` and `DB_NAME` appear in `.env.example` for
@@ -238,7 +242,8 @@ shapes is in Swagger UI at `/docs`.
 | `POST /api/riders/:id/offers/:offerId/accept` | that rider | Done |
 | `POST /api/riders/:id/offers/:offerId/reject` | that rider | Done |
 | `POST /api/payments/webhook` | signed by the payment provider | Done |
-| `POST /api/support/ask` | customer, admin | Planned |
+| `POST /api/support/ask` | any signed-in user; answers only about orders the caller can see (the same rule as `GET /api/orders/:id`) | Done |
+| `GET /api/admin/delays` | admin | Done |
 
 Every error has the same shape. Branch on `code`, not `message`:
 
@@ -427,6 +432,106 @@ reconnects. Opening a stream is limited to 60 a minute per user, and a user may 
 **Behind a reverse proxy.** The response sends `X-Accel-Buffering: no` and `Cache-Control: no-transform`. The proxy still needs a long read
 timeout for this path, and should not log the query string on it (the token can be in it).
 
+## AI support
+
+`POST /api/support/ask` answers questions such as "where is my order?" and "why is it late?". A language model (Claude Sonnet 5.6, through
+Anthropic's API) writes the answer, but every fact in it has to come from a tool call made while answering, and the answer is checked
+against the database before it is sent.
+
+```bash
+curl -X POST https://tomato-live-v1.duckdns.org/api/support/ask \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"question": "Why is my order late?", "order_id": "<order_id>"}'
+```
+
+An example response (the values are illustrative):
+
+```json
+{
+  "answer": "Your order is ready at the restaurant, but no rider has been free nearby for the last 12 minutes, so we are still looking. It should reach you in about 25 minutes.",
+  "order_id": "6c1f...",
+  "status": "READY",
+  "payment_status": "PAID",
+  "eta_seconds": 1500,
+  "delay": {
+    "reason": "NO_RIDER_AVAILABLE",
+    "is_delayed": true,
+    "evidence": ["Finding a rider has taken 12 min so far (usually within 5 min).", "No free rider was in range 3 times."]
+  },
+  "tools_used": ["get_order_status", "classify_delay", "get_eta"],
+  "source": "llm"
+}
+```
+
+`order_id` is optional: without it the caller's latest active order is used (or their latest order). `message` or `query` work in place of
+`question`, and `orderId` in place of `order_id`. Only `answer` can have been written by the model. `status`, `payment_status`,
+`eta_seconds` and `delay` are always copied from the database, so a client can show them as they are.
+
+**Tools.** The model can only read, and only orders the caller can see. Each tool goes through the same visibility rule as
+`GET /api/orders/:id`, so a question that names someone else's order gets "not found", whatever the question says.
+
+| Tool | Returns |
+| --- | --- |
+| `get_order_status` | Status, payment status, total, restaurant, whether a rider is assigned, and when each step happened |
+| `get_eta` | Seconds and whole minutes to arrival, and which part of the journey the estimate is based on (the same estimate as live tracking) |
+| `get_rider_location` | How long ago the rider last reported, whether that position is stale, and the distance to the restaurant and to the customer |
+| `classify_delay` | The delay reason and its evidence (below) |
+| `get_order_timeline` | The order's events: status changes, payment, offers made, expired or declined, rider assigned, no rider available |
+| `list_my_recent_orders` | The caller's five latest orders, for questions that name none |
+
+All tools in one answer read the order once, so they describe the same moment. The tool schemas are strict, the system prompt is fixed
+(so it is served from the prompt cache), and the customer's text is passed inside `<question>` tags as data, not instructions.
+
+**No invented status.** An answer is replaced by the template answer (`"source": "fallback"`, with a `fallback_reason`) when:
+
+- it says the order was accepted, is ready, was picked up, was delivered or was cancelled (or writes a status code) and the database says
+  the order never reached that step (`ungrounded_claim:DELIVERED`, for example). "It will be delivered in 10 minutes" or "once it is ready"
+  are not claims; "it has been delivered" is;
+- the model answered about the order without calling a tool for it in this request (`answer_without_lookup`);
+- the model refused, ran out of turns or stopped for any reason other than finishing (`refusal`, `too_many_turns` and so on), the API
+  failed (`provider_error:<status>`), or it took longer than `SUPPORT_TIMEOUT_MS` (`timeout`);
+- no API key is configured (`llm_not_configured`).
+
+The template is built from the same facts the tools return: where the order is, the delay reason with its evidence when it is late (or
+when the question asks why), and the ETA. It is plainer, but it is always true, and a unit test checks that it passes the same grounding
+check for every status. If a model request is declined by Anthropic's safety filters, the API first retries it on a fallback model itself
+(the server-side fallback beta) before the template is used.
+
+**Delay reasons.** Why an order is late is decided by rules, not by the model, so the same order always gets the same reason and every
+reason comes with the numbers behind it. The model only puts it into words. The order's journey is split into legs, each with a usual
+time, and the reason is the leg furthest past its time:
+
+| Leg | Usual time | Reason when it runs over |
+| --- | --- | --- |
+| Placed, until paid | 5 min | `PAYMENT_PENDING` |
+| Paid, until the restaurant accepts | 5 min | `RESTAURANT_SLOW_ACCEPT` |
+| Accepted, until ready | the restaurant's average preparation time + 5 min | `KITCHEN_PREP_DELAY` |
+| Ready, until a rider accepts | 5 min | `NO_RIDER_AVAILABLE`, or `RIDER_OFFER_TIMEOUTS` when riders were offered it and let it lapse or declined more often than nobody was free |
+| Rider assigned, until picked up | 15 min | `RIDER_FAR_FROM_PICKUP` |
+| Picked up, until delivered | trip time × 1.5 + 5 min | `SLOW_IN_TRANSIT` |
+
+A rider carrying the order who has gone silent for longer than `RIDER_OFFLINE_AFTER_SECONDS` is `RIDER_OFFLINE` straight away, even before
+the leg runs late. Otherwise the result is `ON_TIME`, or `ORDER_CANCELLED` with the cancel reason.
+
+**For ops.** `GET /api/admin/delays?limit=50` (admin only) classifies every active order, oldest first up to `limit` (at most 200), returns
+the late ones first, most overdue at the top, and counts each reason:
+
+```json
+{
+  "generated_at": "2026-12-26T14:05:00.000Z",
+  "counts": { "ON_TIME": 41, "NO_RIDER_AVAILABLE": 3, "KITCHEN_PREP_DELAY": 2, "...": 0 },
+  "orders": [
+    {
+      "order_id": "6c1f...", "status": "READY", "restaurant": "Spice Route", "reason": "NO_RIDER_AVAILABLE", "is_delayed": true,
+      "stage": "dispatch", "overrun_seconds": 420, "evidence": ["..."], "eta_seconds": 1500, "age_seconds": 2100
+    }
+  ]
+}
+```
+
+**Model settings.** `claude-sonnet-5-6` with low effort (short factual answers), at most 6 round trips per question, 1 SDK retry, and a
+25-second budget. Without `ANTHROPIC_API_KEY` the endpoint still works and answers from the template.
+
 ## Rate limits
 
 Counters live in Redis, so limits hold across restarts and across several instances. A caller is the signed-in user,
@@ -440,6 +545,7 @@ otherwise the client IP (an IPv6 client counts as its whole /64 network).
 | `POST /api/eval/actors` | 30 a minute | IP |
 | `POST /api/riders/:id/location` | 120 a minute | rider (its own counter, so pings never spend the global budget) |
 | `GET /api/riders/:id/offers` | 600 a minute | rider (its own counter, so polling never starves accept and reject) |
+| `POST /api/support/ask` | 20 a minute | user (each question can cost several paid model calls) |
 | `GET /api/orders/:id/track` | 60 a minute | user (opening a stream only; its messages are not requests. Open streams per user are capped separately) |
 | `/health`, `/docs`, `POST /api/payments/webhook` | not limited | |
 
@@ -471,6 +577,11 @@ HTTP server with real SSE clients over the real database, Redis and queue (a who
 second server instance receiving pings handled by the first, the Redis subscriber dropping, shutdown with streams open), and a heartbeat
 suite with a one-second heartbeat.
 
+AI support is tested without spending anything on the model: the delay rules, the grounding check (including a check that the template
+never fails it, for every status) and the tools are unit-tested, the tool loop runs against a scripted fake client (parallel tool calls,
+tool errors, refusal, the turn limit), and the service is tested with a scripted model that reads the order, skips it, claims a status
+the order has not reached, fails or hangs. An end-to-end suite runs both endpoints on the real database with no model configured.
+
 ## Project layout
 
 ```
@@ -495,6 +606,7 @@ backend/
     dispatch/          dispatch queues, the worker, candidate search, the offer transaction, answering offers, the timeout job and the recovery sweep
     queue/             BullMQ setup; starts workers only when PROCESS_ROLE allows
     eval/              POST /api/eval/actors test hook
+    support/           AI support: order facts, delay rules, the model's tools and loop, the grounding check, the template answer, the ops delay report
     generated/         Prisma client (generated on install, not committed)
   test/                end-to-end tests
 ```
@@ -523,7 +635,11 @@ backend/
 - The end-to-end suites share one database and Redis, and every suite process starts its test locations from the same place. If a run is killed part-way, the rows it created stay behind (test accounts are named `e2e-dispatch-*@test.local`), and the next run's recovery sweep can offer a leftover READY order to one of its own riders, which then fails that suite's cleanup (not its tests). Deleting those accounts and their orders fixes it.
 - `eslint`/`oxlint` could not run on the development machine (a Windows policy blocks the native
   binary), so linting is not part of the checks so far. Types are checked by `npm run build`.
-- No hosting yet; the live link is added once chosen.
+- The grounding check reads English sentence patterns. It catches the claims that matter (accepted, ready, picked up, delivered, cancelled, and the raw status codes), but an answer in another language, or an unusual phrasing, gets through unchecked. The fields next to the answer (`status`, `eta_seconds`, `delay`) always come from the database.
+- The delay thresholds (5 minutes to pay, 5 to accept, the restaurant's preparation time plus 5, 5 to find a rider, 15 to collect, the trip time × 1.5 plus 5) are reasonable guesses, not measured from real deliveries.
+- Questions, and the order facts the tools return, are sent to Anthropic's API. The order data sent holds no names, addresses or contact details, but the question text is whatever the customer typed.
+- Support answers are one question at a time; there is no conversation memory between requests.
+- The deployment is one EC2 instance with PostgreSQL and Redis on the same machine, so it is a single point of failure, and backups are not automated.
 
 ## AI usage log
 
@@ -565,9 +681,12 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00018 | Dispatch (part 3) | Wrote the handler for the 30 s timeout job (expire the offer, free the slot, queue the order for the next rider, or look again if it woke up early), the recovery sweep (stale offers, READY orders with no dispatch job, idempotency keys older than 24 hours) with its timer, and the tests. An accept of an offer the timeout had already closed now gets `OFFER_EXPIRED`, like one that has only just run out. | Unit tests for the timeout processor, the sweep timer and the sweep service (with fakes: partial failure, paging past one batch). 15 end-to-end tests with 2 s offers: six of the real timeout job (an offer untouched early, then expired and passed to the next rider; nobody else free, then a rider who turns up; an accepted offer or a cancelled order left alone; a late accept refused while the next rider takes the order; a job that wakes before the deadline putting itself back) and nine race tests (an accept and a timeout both queued behind a held order lock while the deadline passes, in both orders of arrival; the deadline still far off; 20 simultaneous timeouts expiring an offer once; 12 rounds of an accept landing within milliseconds of the deadline). 8 end-to-end tests of the sweep. Nine deliberate breakages were run: timeout without the order lock, deadline ignored, closing an offer whatever its status, no reschedule when woken early, the old error code, no head start for the timeout job, sweep ignoring the READY check, key purge ignoring age, and no re-queue after a timeout. Each was caught by at least one test. The last was caught by the timeout suite but not the recovery suite, because the sweep's own second step re-queues the order, which is the safety net doing its job. That the sweep skips orders that already have a dispatch job is covered only by a unit test, since queueing twice is harmless by design. The built server was run with a 4 s offer window and a 2 s sweep (16 checks): an unanswered offer went to the other rider after 4.3 s, a READY order with no job was found in about a second, and an offer whose timeout job was deleted from Redis was expired by the sweep 5.8 s past its deadline. No double assignment and no server errors. | Defaults I approved: continue with 00018. The AI deviated from its own earlier plan in one place, worth questioning: it planned the sweep as a queue-scheduler job and built it as a plain timer like the presence sweeper, because every repair is idempotent and locked, so several instances sweeping only repeat cheap queries (the README lists the trade-off). The AI also changed behaviour it had shipped in 00017, without asking me first: an accept of an already EXPIRED offer was `OFFER_NOT_PENDING` and is now `OFFER_EXPIRED`, so a rider hears the same thing whether or not the timeout job got there first. Things a reviewer should know: one mutation run left a suite's rows in the shared database; I could not reproduce it, deleted them with a script limited to the test accounts, and raised the e2e hook timeout as a precaution, without proof that was the cause. A mutation run of the key purge also deleted 25 idempotency keys that earlier test runs had left in the shared database. My first real-server check of the sweep passed for the wrong reason (the rider's list hides a lapsed offer before anything has expired it), and I replaced it with a check on the offer's status in the database. |
 | 00019 | Docker | Wrote the Dockerfile (a build stage that compiles and prunes the dev dependencies, a runtime stage that runs as the non-root `node` user with a liveness health check), the entrypoint that applies migrations before starting the app, the compose file and `.dockerignore`. Moved `prisma` from dev dependencies to dependencies so the container can run migrations, and pinned `importFileExtension = "js"` in the Prisma generator. | Built the image and ran it against the real PostgreSQL and Redis on this machine with a 14-check script: health, readiness, docs, admin sign-in, the error body, a forged webhook refused and a signed one accepted, then an order through payment, dispatch and acceptance to delivery, with the database checked afterwards. Stopped it with SIGTERM: exit code 143 after 0.9 s, not a kill after the grace period. Production mode refused the placeholder JWT secret and started with real ones. Then the same script against a throwaway network with an empty PostgreSQL and Redis, so the migrations ran from scratch and the hand-written constraints were there. Compose accepts one network named for both PostgreSQL and Redis. | The first image built without errors and crashed on start: the build ran `prisma generate` before the tsconfig was copied in, and without a tsconfig Prisma writes `.ts` import paths that Node cannot load. Only running the container showed it; a green build proved nothing. I had described PostgreSQL as being on `common_docker_network`; the AI inspected the containers and found it on `permanantdockerizedservices_common_docker_network` (Compose prefixed the name) with only Redis on the plain one, so the compose file joins both and the names are settings. Moving `prisma` into dependencies edits package.json and the lockfile, which the AI did without asking first (the lockfile change is dependency flags only). The row above had an extra empty table cell that shifted its columns; fixed here. The AI printed my local development credentials into the session once, from a `docker compose config` dump (local values, in no file). My earlier cleanup scripts never deleted payment events, so 7 rows from 22 and 23 Dec are still in the development database. Not checked: the image has only run on x86-64 (an ARM host builds it from the same Dockerfile, untried), and the exit code does not prove the app's shutdown hooks ran. |
 | 00020 | Live tracking (M5) | Wrote live order tracking: `GET /api/orders/:id/track` as Server-Sent Events with the full state in every message. The Redis fan-out (the ping script publishes each accepted ping from inside the same script; the order, payment and offer services publish a "something changed" note after they commit; one shared subscriber connection per process). The per-customer stream (subscribe before reading, throttled position messages with a trailing flush, a heartbeat that re-reads and keeps the ETA counting down, `end` and close on DELIVERED or CANCELLED). The ETA estimate, the promised ETA stored when the restaurant accepts, the opt-in for a token in the query string, a cap on streams per user, and closing streams on shutdown. | 110 new unit tests (429 in all): the ETA, message building, the Redis hub with a fake subscriber, the stream with a fake response and fake timers, the guard. 32 new end-to-end tests on the real database, Redis and queue worker: a whole order from payment through real dispatch to delivery as the customer sees it, the access rules, bursts of pings, a second server instance, the subscriber connection dropping, shutdown with streams open, and a suite with a one-second heartbeat. Seventeen deliberate breakages were each caught by at least one test: no ownership check, stream cap off by one, no announcement after a status change, a payment or an accept, the ping script not publishing, no `end` on a final state (while live, and on connecting), the stale flag ignored, no resync after a reconnect, streams not closed on shutdown, a query-string token accepted on every route, the promised ETA not stored, no throttling, another rider's pings not ignored, subscriptions not released on hang-up, and reading before subscribing. Two of those are caught only by unit tests: the other-rider guard, which survived the end-to-end suite when I tried it (a stream only listens to its own rider's channel, so the guard matters only when the rider changes), and subscribe-before-read, which I ran against the unit tests only, because the real window is microseconds and an end-to-end test is unlikely to catch it. The built server and then the Docker container each ran a 26-check script as a customer would (payment, acceptance, dispatch, ten positions to the restaurant and ten to the door, delivery, `end`, a stranger's 404, the 11th stream's 429): all 26 passed both times. `docker stop` with a stream still open logged `Closing 1 tracking stream(s)` and the client was hung up after 0.27 s, which is the proof, missing in 00019, that the shutdown hooks run. The full suite (19 files, 394 tests) passes. | I asked for the next piece and the AI chose M5. It made these calls without asking, worth questioning in the walkthrough: SSE rather than a WebSocket; the same visibility as `GET /api/orders/:id` (so the restaurant and the rider can follow too, not only the customer); a token in the URL accepted on this route only, which is a logging risk (listed under limitations); a straight-line ETA with constants it picked (1.3 road factor, 5.5 m/s, 120, 180 and 90 s), not measured against anything; the promised ETA stored once, at acceptance. It also added a line each to the order lifecycle, payment and offer services and changed the Lua ping script, so tracking touches code from earlier commits; their suites still pass. Mistakes and corrections: a test fixture in the first ETA test was wrong (an order accepted 15 minutes ago, past its cooking time), a test flaw and not a code bug; two placeholder edit scripts the AI wrote failed their own safety check before changing anything; a speculative connection-refused check in the service was replaced by a proper error mapping. The 28 tracking tests passed on the first run, so I did not trust them until the breakages above made them fail. My check "a ping reaches the customer quickly" measured 0.84 s median, which is the one-second throttle and not Redis latency: status changes arrive in 20 to 50 ms, positions up to a second later by design. The first batch of breakage runs was interrupted, which left one deliberate breakage in a source file (found by comparing every file with a backup, then restored) and killed a test suite part-way, leaving 14 orders and 20 test accounts in the shared database. The next full run then passed all 394 tests but the recovery suite failed in its cleanup, because its sweep offered an orphaned READY order to its own rider. I deleted the e2e accounts' rows with a script limited to them (and my own smoke runs' queue keys from Redis), the recovery suite passed alone, and a second full run passed clean. Not checked: the ETA against real roads or real riders; a reverse proxy in front (`proxy_buffering off` is untried); a browser's `EventSource` (only a Node client was used); more than 12 streams from one user. |
+| 00021 | Deployment | Set up the AWS side with the AWS CLI on my IAM user's profile: an EC2 t3.small (Ubuntu 24.04, 25 GB disk, ap-south-1) with an Elastic IP, a security group, and an IAM role for Systems Manager Session Manager, plus a first-boot script that adds swap and installs Docker. Wrote `docker-compose.prod.yml` (app, PostgreSQL, Redis, Caddy), the Caddyfile, the production env template and `deploy.sh`, then deployed: the server clones this repository and its `.env` was generated on the server. (This row was added in 00022; 00021 itself did not update the log.) | Over HTTPS on the live domain: `/health` and `/health/ready` (database and Redis up) 200, `/docs` and `/docs-json` 200, plain HTTP redirected to HTTPS, `POST /api/eval/actors` 201 with tokens, migrations applied and the admin created. `docker compose config` and `bash -n` on the deploy script. | Decided by me: EC2 (t3.small, 25 GB) on the account's free credits, a free DuckDNS name with HTTPS, shell access through Session Manager only with port 22 closed (I first had SSH open to my IP, then asked for it closed), and deploying by git pull on the server instead of copying files. I asked for, then had reverted, a loopback port to reach PostgreSQL from pgAdmin, because it needs a tunnel kept open. Problems on the way: the AWS CLI on Windows wrote the SSH key with Windows line endings, which OpenSSH refused until fixed; Git Bash rewrote an `/aws/...` parameter path as a Windows path until path conversion was turned off for that call; the AI's SSH loop that waited for the server to boot was interrupted by me to ask what it was connecting to. Credentials stayed in a local file listed in `.git/info/exclude` and were never pasted into the chat. Not done yet: automated backups, and deactivating the administrator access key used for setup. |
+| 00022 | AI support (M7) | Wrote `POST /api/support/ask` and `GET /api/admin/delays`: one service that reads everything support may say about an order (status, timestamps, the live tracking state and ETA, the event timeline) with the same visibility rule as `GET /api/orders/:id`; rule-based delay classification with evidence; six read-only, strict tools; the tool loop on Anthropic's SDK (Sonnet 5.6, low effort, prompt caching, server-side refusal fallback, a 6-turn limit, a timeout); the grounding check; the template answer; a per-user rate limit of 20 a minute; and the tests. | 76 new unit tests (505 in all): every delay reason and its evidence, the largest overrun winning, missing timestamps not read as a running leg; the grounding check on claims, non-claims and conditionals; the template for every status, including a check that it never fails grounding; the tools' scoping (someone else's order, a non-UUID id, a database failure); the loop against a scripted client (parallel tool calls in one message, tool errors, refusal, `max_tokens`, `schema_enforcement_failed`, empty answer, the turn limit); and the service with a scripted model that answers correctly, claims an unreached status, skips the lookup, fails, hangs, or is told to read another customer's order. 6 new end-to-end tests on the real database (a delayed order explained with its evidence, a 404 for a stranger, validation, the ops report sorted late-first, 403 for a customer). The full suites pass: 34 unit files, 20 end-to-end files (400 tests). The Anthropic key was checked against the live API (the model list includes `claude-sonnet-5-6`). | Decided by me: Anthropic's API, and Sonnet 5.6 rather than Opus because Opus would use the credits much faster. The AI chose, worth questioning in the walkthrough: delay reasons by rules rather than by the model (repeatable and testable; the model only words them), the thresholds in the delay table (guesses, not measured), throwing away any model answer that claims an unreached status or was written without a lookup (a false alarm costs a plainer answer, never a wrong one), any signed-in user may ask (restaurants and riders about their own orders), and the endpoint still answering from the template with no API key. Corrections: writing the tests showed the claim check would reject "once it is picked up, ...", so claims inside a conditional clause (once, when, if, until, ...) no longer count; reading the code again showed that an order whose rider was set without a `RIDER_ASSIGNED` event would be classified as still looking for a rider, so the classifier now falls back to the time the order was ready. The first spec file did not type-check (Vitest does not check types); `tsc` caught it. Not checked: lint (oxlint is blocked by Windows policy on this machine, as before), and the model's answers on the live server, which are checked after this deploy. |
 
 ### Where AI was not used
 
 - Setting up the PostgreSQL and Redis containers, and all git add, commit and push commands.
-- Choosing the stack, deferring the hosting and LLM provider decisions, and deciding what stays out of the repository.
+- Choosing the stack, the hosting (AWS EC2 with a free DuckDNS name) and the LLM provider and model (Anthropic's API, Sonnet 5.6 rather than Opus because of cost), and deciding what stays out of the repository.
+- Creating the AWS account and IAM user, the Anthropic API key and the DuckDNS domain, and keeping those credentials out of the chat.
 - Supplying the brief: the AI worked only from the screenshots I provided.

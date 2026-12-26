@@ -81,6 +81,13 @@ export const envSchema = z
     // Open tracking streams one user may hold on one server. Each is a held-open connection.
     TRACK_MAX_STREAMS_PER_USER: positiveInt.default(10),
 
+    // AI support (POST /api/support/ask). Without a key the endpoint still answers, from a fixed template
+    // filled with the same order data the model would have read, so it never depends on the LLM being up.
+    ANTHROPIC_API_KEY: z.string().trim().min(1).optional(),
+    SUPPORT_MODEL: z.string().trim().min(1).default('claude-sonnet-5-6'),
+    // The whole answer, every model round-trip and tool call included. Past it the template answer is sent.
+    SUPPORT_TIMEOUT_MS: positiveInt.default(25_000),
+
     // Prefix for every queue key in Redis. Several deployments (or a test run and a dev
     // server) can share one Redis without consuming each other's jobs by using different ones.
     QUEUE_PREFIX: z

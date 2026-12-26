@@ -17,6 +17,8 @@ export const LIMITS = {
   // Opening a tracking stream. A person opens one per order they follow; a client that reconnects in a
   // loop is refused instead of eating the global budget.
   trackStream: 60,
+  // Each question can cost several paid model calls. A person asks a handful; a script is cut off.
+  supportAsk: 20,
 } as const;
 
 const WINDOW_MS = 60_000;
