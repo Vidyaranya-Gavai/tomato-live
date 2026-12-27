@@ -21,6 +21,7 @@
     "db:status": "prisma migrate status",
     "db:studio": "prisma studio",
     "webhook:send": "node --env-file=.env scripts/send-webhook.ts",
+    "simulate": "node scripts/simulate.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:cov": "vitest run --coverage",

@@ -266,7 +266,7 @@ active_load + reserved < capacity`, backed by the `CHECK` constraint. On accept,
 (`reserved - 1, active_load + 1`), so the rider's total never changes.
 
 Tests prove it under real races: 12 dispatchers at once for one order make one offer; 30 orders racing for 5 riders of capacity 2 make
-exactly 10 offers; 20 identical accepts make one assignment. With the locks and the index deliberately removed, those tests fail.
+exactly 10 offers; 20 identical accepts make one assignment. With the locks and the index deliberately removed, those tests fail. On the live deployment, the simulator (G2) ran the brief's scale, 100 riders and 300 orders in 2 minutes: all delivered, no order accepted twice, no rider over capacity, and the riders' counters matched their orders and offers in the production database afterwards.
 
 ### What happens when a rider accepts after the timeout
 

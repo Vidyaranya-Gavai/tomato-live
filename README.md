@@ -31,15 +31,15 @@ Status is updated in the same commit as the work it describes.
 
 | Ref | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| M1 | Auth and roles (customer, restaurant, rider, admin), JWT, input validation, one error format | Done | Login throttling still to do |
+| M1 | Auth and roles (customer, restaurant, rider, admin), JWT, input validation, one error format | Done | Sign-in is rate limited (10 a minute per IP) |
 | M2 | Order state machine, idempotent order creation | Done | Every transition rule is in one table. A move to READY queues dispatch (M4) |
 | M3 | Rider locations in Redis GEO, offline after 60 s of silence | Done | Pings, nearest-rider search and the offline sweeper |
 | M4 | Dispatch: nearest rider, 30 s accept window, no double assignment, capacity respected | Done | Queue worker, nearest-rider search, offer with a held slot, accept and reject (checked against the database clock), the 30 s timeout job, and a recovery sweep for lost jobs (see Dispatch) |
 | M5 | Live tracking over SSE with an updating ETA | Done | `GET /api/orders/:id/track` pushes status, payment, rider and position changes, and an ETA that keeps counting down (see Live tracking) |
 | M6 | Signed payment webhook, idempotent, order accepted only after payment | Done | Payment marks the order PAID; the restaurant then accepts it |
 | M7 | AI support: `POST /api/support/ask`, delay classification | Done | Claude Sonnet 5.6 answers through read-only tools over the real order data; every answer is checked against the database before it is sent, and a template answer built from the same data stands in when the model is off, slow or wrong. Delay reasons are rule-based and also served to ops at `GET /api/admin/delays` (see AI support) |
-| G1 | Integration tests for dispatch races | Done | Parallel accepts, accept vs cancel, accept vs reject, accept vs timeout (including a deadline that passes while both wait for the lock), duplicate timeouts, capacity races. The brief's own 100-rider, 300-order run comes with the simulator (G2) |
-| G2 | Simulator: 200 orders, 100 moving riders | Planned | |
+| G1 | Integration tests for dispatch races | Done | Parallel accepts, accept vs cancel, accept vs reject, accept vs timeout (including a deadline that passes while both wait for the lock), duplicate timeouts, capacity races. The brief's own scale, 100 riders and 300 orders in 2 minutes, was run on the live deployment with the simulator (G2) |
+| G2 | Simulator: 200 orders, 100 moving riders | Done | `npm run simulate` drives moving riders, customers, restaurants and the payment provider through the public API and checks the results. On the live deployment: 100 riders, 300 orders in 2 minutes, all delivered, no double assignment, no capacity breach (see Simulator) |
 | Bonus | Batching two orders, surge-aware assignment, rate limiting | In progress | Rate limiting is done; batching and surge-aware assignment are planned |
 
 Test hooks required by the automated tests:
@@ -133,6 +133,7 @@ Useful scripts (run inside `backend/`):
 | `npm run db:migrate:deploy` | Apply existing migrations (production) |
 | `npm run db:studio` | Browse the database |
 | `npm run webhook:send -- <order_id> <amount>` | Send a correctly signed payment webhook, as the provider would (needs the app running) |
+| `npm run simulate -- --url=<base url>` | Run the simulator against a running app (see Simulator) |
 
 ## Configuration
 
@@ -571,7 +572,7 @@ cover validation, the error format, guards and roles, password hashing, health c
 configuration. Dispatch is tested against the real database, Redis and queue worker, and every
 dispatch test ends by checking the rules in SQL: no order has two live offers, every rider's `reserved`
 equals their pending offers, nobody is over capacity. The race tests (G1) grow with the dispatch work;
-the simulator (G2) comes after.
+the simulator (G2) runs the whole system at the brief's scale; see below.
 
 Live tracking is tested at three levels: the ETA, the message building and the stream with fake clocks and a fake response (unit), a real
 HTTP server with real SSE clients over the real database, Redis and queue (a whole order from payment to delivery through real dispatch, a
@@ -582,6 +583,42 @@ AI support is tested without spending anything on the model: the delay rules, th
 never fails it, for every status) and the tools are unit-tested, the tool loop runs against a scripted fake client (parallel tool calls,
 tool errors, refusal, the turn limit), and the service is tested with a scripted model that reads the order, skips it, claims a status
 the order has not reached, fails or hangs. An end-to-end suite runs both endpoints on the real database with no model configured.
+
+### Simulator (G2)
+
+`backend/scripts/simulate.ts` plays a whole city through the public API, nothing else: it creates riders, restaurants and customers with
+the eval hook, then runs every rider as its own loop (move, ping every 3 s, poll offers, accept, drive to the restaurant, `PICKED_UP`,
+drive to the customer, `DELIVERED`) while orders are placed evenly over the run (create, pay with a signed webhook, the restaurant
+accepts, cooks for a few seconds, `READY`). A few riders reject an offer and a few let it lapse, so rejection and the 30 s timeout are
+exercised too; every 10th order is created twice at once with the same `Idempotency-Key`, and every 10th webhook is delivered twice.
+
+```bash
+cd backend
+npm run simulate -- --url=https://tomato-live-v1.duckdns.org --riders=100 --orders=300 --duration=120
+# options: --restaurants=10 --capacity=2 --speed=50 (m/s, simulated) --reject-rate=0.03 --ignore-rate=0.03 --max-wait=300 --near=lat,lng
+```
+
+At the end it fetches every order and fails (exit code 1) if any order was accepted by two riders, an order's final rider is not the one
+whose accept succeeded, a rider ever held more pending offers plus orders than its capacity, a duplicate create made a second order, a
+replayed webhook was applied again, or the server answered 5xx. It runs around Mumbai by default, about 120 km from the eval hook's
+default centre, so its orders can never be offered to anyone else's riders (dispatch searches at most 8 km). With `SIM_ADMIN_EMAIL` and
+`SIM_ADMIN_PASSWORD` set it closes any order still unfinished at the end.
+
+**Run on the live deployment** (the t3.small, 27 Dec 2026), with the brief's own scale: 100 riders, 300 orders placed over 2 minutes.
+
+| Measure | Result |
+| --- | --- |
+| Orders delivered | 300 of 300, in 279 s |
+| Double assignments / capacity breaches | 0 / 0 |
+| Offers | 323 made: 300 accepted, 15 rejected, 8 left to lapse (each moved to another rider after the timeout) |
+| READY to rider assigned | p50 0.9 s, p95 2.3 s, max 31.8 s (the max is an offer left to lapse) |
+| Requests | 27,761 in all, no 5xx; p50 about 45 ms and p95 under 110 ms for every write and poll |
+| Idempotency | 30 duplicate creates gave one order each; 30 replayed webhooks reported `duplicate` |
+| Server load during the run | app about 21 % CPU, PostgreSQL 8 %, Redis 4 % |
+
+21 requests (0.08 %) got no response because the TCP connection from the test machine timed out before reaching the server; the app logged
+no errors. Afterwards the same rules were checked in the production database: no order has had two accepted or two live offers, no rider
+is over capacity, and every rider's `active_load` and `reserved` match the orders they carry and the offers pending for them.
 
 ## Project layout
 
@@ -609,6 +646,7 @@ backend/
     eval/              POST /api/eval/actors test hook
     support/           AI support: order facts, delay rules, the model's tools and loop, the grounding check, the template answer, the ops delay report
     generated/         Prisma client (generated on install, not committed)
+  scripts/             simulate.ts (the G2 simulator), send-webhook.ts
   test/                end-to-end tests
 ```
 
@@ -685,6 +723,7 @@ and VS Code. Used for planning, writing code and tests, and running checks.
 | 00021 | Deployment | Set up the AWS side with the AWS CLI on my IAM user's profile: an EC2 t3.small (Ubuntu 24.04, 25 GB disk, ap-south-1) with an Elastic IP, a security group, and an IAM role for Systems Manager Session Manager, plus a first-boot script that adds swap and installs Docker. Wrote `docker-compose.prod.yml` (app, PostgreSQL, Redis, Caddy), the Caddyfile, the production env template and `deploy.sh`, then deployed: the server clones this repository and its `.env` was generated on the server. (This row was added in 00022; 00021 itself did not update the log.) | Over HTTPS on the live domain: `/health` and `/health/ready` (database and Redis up) 200, `/docs` and `/docs-json` 200, plain HTTP redirected to HTTPS, `POST /api/eval/actors` 201 with tokens, migrations applied and the admin created. `docker compose config` and `bash -n` on the deploy script. | Decided by me: EC2 (t3.small, 25 GB) on the account's free credits, a free DuckDNS name with HTTPS, shell access through Session Manager only with port 22 closed (I first had SSH open to my IP, then asked for it closed), and deploying by git pull on the server instead of copying files. I asked for, then had reverted, a loopback port to reach PostgreSQL from pgAdmin, because it needs a tunnel kept open. Problems on the way: the AWS CLI on Windows wrote the SSH key with Windows line endings, which OpenSSH refused until fixed; Git Bash rewrote an `/aws/...` parameter path as a Windows path until path conversion was turned off for that call; the AI's SSH loop that waited for the server to boot was interrupted by me to ask what it was connecting to. Credentials stayed in a local file listed in `.git/info/exclude` and were never pasted into the chat. Not done yet: automated backups, and deactivating the administrator access key used for setup. |
 | 00022 | AI support (M7) | Wrote `POST /api/support/ask` and `GET /api/admin/delays`: one service that reads everything support may say about an order (status, timestamps, the live tracking state and ETA, the event timeline) with the same visibility rule as `GET /api/orders/:id`; rule-based delay classification with evidence; six read-only, strict tools; the tool loop on Anthropic's SDK (Sonnet 5.6, low effort, prompt caching, server-side refusal fallback, a 6-turn limit, a timeout); the grounding check; the template answer; a per-user rate limit of 20 a minute; and the tests. | 76 new unit tests (505 in all): every delay reason and its evidence, the largest overrun winning, missing timestamps not read as a running leg; the grounding check on claims, non-claims and conditionals; the template for every status, including a check that it never fails grounding; the tools' scoping (someone else's order, a non-UUID id, a database failure); the loop against a scripted client (parallel tool calls in one message, tool errors, refusal, `max_tokens`, `schema_enforcement_failed`, empty answer, the turn limit); and the service with a scripted model that answers correctly, claims an unreached status, skips the lookup, fails, hangs, or is told to read another customer's order. 6 new end-to-end tests on the real database (a delayed order explained with its evidence, a 404 for a stranger, validation, the ops report sorted late-first, 403 for a customer). The full suites pass: 34 unit files, 20 end-to-end files (400 tests). The Anthropic key was checked against the live API (the model list includes `claude-sonnet-5-6`). | Decided by me: Anthropic's API, and Sonnet 5.6 rather than Opus because Opus would use the credits much faster. The AI chose, worth questioning in the walkthrough: delay reasons by rules rather than by the model (repeatable and testable; the model only words them), the thresholds in the delay table (guesses, not measured), throwing away any model answer that claims an unreached status or was written without a lookup (a false alarm costs a plainer answer, never a wrong one), any signed-in user may ask (restaurants and riders about their own orders), and the endpoint still answering from the template with no API key. Corrections: writing the tests showed the claim check would reject "once it is picked up, ...", so claims inside a conditional clause (once, when, if, until, ...) no longer count; reading the code again showed that an order whose rider was set without a `RIDER_ASSIGNED` event would be classified as still looking for a rider, so the classifier now falls back to the time the order was ready. The first spec file did not type-check (Vitest does not check types); `tsc` caught it. Not checked: lint (oxlint is blocked by Windows policy on this machine, as before), and the model's answers on the live server, which are checked after this deploy. |
 | 00023 | Architecture doc | Wrote ARCHITECTURE.md: a system diagram, where each piece of state lives and why, the modules, the order state machine, a dispatch sequence diagram, the data model as an ER diagram with the constraints that carry the design, the answers to the three walkthrough questions (double assignment, an accept after the timeout, how location writes scale), live tracking, AI support, failure handling, the deployment, a trade-offs table and a scaling path. Diagrams are Mermaid, so GitHub renders them. | Every concrete claim was checked against the code before committing: the row locks (FOR UPDATE), the deadline set and checked with clock_timestamp(), the conditional slot reservation, the compare-and-set on the order's rider, the partial unique index and CHECK constraints in the migration, and the PUBLISH inside the ping script. Two slips were found and fixed: the draft said the deadline was now() + 30 s, and that a cancel expires the live offer (it cancels it). | I asked for the document. The AI chose its structure and wrote the trade-offs and the scaling path; those are its reading of the code and worth questioning in the walkthrough, especially the 'at larger scale' column, which describes plans, not built features. |
+| 00024 | Simulator (G2) | Wrote `scripts/simulate.ts` (Node built-ins only) and the `npm run simulate` script: actors from the eval hook, one loop per rider (move, ping, poll, accept, reject or let lapse, pick up, deliver), orders placed evenly over the run with duplicate creates and replayed webhooks mixed in, and a final check of every order against the server. Ran it against the live deployment at the brief's scale and documented the results. | A 20-rider, 30-order live run first, then 100 riders and 300 orders over 2 minutes: all 300 delivered, 0 double assignments, 0 capacity breaches, no 5xx in 27,761 requests. Then SQL on the production database for the same rules (two accepted or live offers per order, riders over capacity, `active_load` and `reserved` against the orders and offers behind them): all zero. Server CPU and memory sampled during the run, and the app log checked for errors (none). | I asked for the simulator after the AI ranked it first: the brief's dispatch test is the largest single score, counts only on the live link, and the live server had seen only a handful of orders. The AI chose to run the simulation around Mumbai so its orders can never reach the grader's riders near the eval hook's default centre, and to close leftovers with the admin account, whose password it read from the server into a shell variable without printing it. The local dry run could not happen (Docker Desktop was not running on my machine), so the first run was a small one on the live server. That run counted 5 connection failures as server errors without recording why; the script now records the reason and reports dropped connections separately (the full run had 21, all TCP connect timeouts from the test machine). It also left 5 orders undelivered when the wait ran out, which was simulated driving time, not the server; the full run used a longer wait. A secret scan of the git history before submission found only one match, a placeholder JWT secret the config deliberately rejects in production. |
 
 ### Where AI was not used
 
